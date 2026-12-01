@@ -9,3 +9,13 @@ __pycache__/
 *.3ds
 *.cci
 *.cxi
+
+# Game data and local research (copyrighted / third-party / keys): never commit
+/rom/
+*.txt.keys
+aes_keys*.txt
+/re/*
+!/re/NOTES.md
+!/re/xref.py
+!/re/tools/
+/re/tools/__pycache__/

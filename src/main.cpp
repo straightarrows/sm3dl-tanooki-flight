@@ -6,6 +6,7 @@
 #include "loader.h"
 #include "log.h"
 #include "memory.h"
+#include "mods.h"
 #include "platform.h"
 #include "save_storage.h"
 #include "video/internal.h"
@@ -159,6 +160,8 @@ GameImage load(const char *path) {
     const bool hashed = SHA256(code.data(), code.size(), hash.data()) != nullptr;
 #endif
     if (!hashed || hash != expected_code) fatal("%s", cartridge_required);
+    // userdata/mods/0004000000053f00/romfs/: whole-file RomFS replacements (the Flight anim)
+    mods::apply(dump(), "", dump().program_id());
     mem::init();
     return load_game();
 }

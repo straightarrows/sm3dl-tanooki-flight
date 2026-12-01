@@ -14,6 +14,336 @@ def edit(path, transform):
     path.write_text(transform(path.read_text(encoding="utf-8")), encoding="utf-8")
 
 
+def replace_exact(source, old, new):
+    if source.count(old) != 1:
+        raise RuntimeError(f"expected one match for {old[:60]!r}")
+    return source.replace(old, new)
+
+
+ROMFS_ADD_DECL = """    std::vector<uint8_t> header_patch_, dir_meta_; // set once mod files were added (tables rebuilt)
+    std::vector<uint8_t> meta_prefix_; // the rebuilt dir hash, dir and file hash tables, served from 0x28
+    int add_romfs_files(const std::vector<std::pair<std::string, std::filesystem::path>> &files);
+    bool romfs_lookup_check(const std::string &rel);
+    bool index_romfs();"""
+
+ROMFS_APPLY_OLD = """int Dump::apply_romfs_mod(const std::filesystem::path &dir) {
+    int replaced = 0, skipped = 0;
+    std::error_code ec;
+    for (auto &e : std::filesystem::recursive_directory_iterator(dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        std::string rel = std::filesystem::relative(e.path(), dir, ec).generic_string();
+        uint64_t size = e.file_size(ec);
+        if (replace_romfs_file(rel, {level5::Piece{size, {}, ~0ull, e.path().string()}})) replaced++;
+        else if (skipped++ < 10) LOG("mods: %s isn't in the game's RomFS; adding files isn't supported", rel.c_str());
+    }
+    return replaced;
+}"""
+
+# LayeredFS on a 3DS adds files the game doesn't have; this does the same here. The RomFS
+# tables (directory and file entries and their hash tables) are rebuilt with the new entries and
+# served from memory in their usual place after the header (nn::fs assumes that layout), with any
+# file data they now cover moved to the end. The game's own lookups then find the new files. The
+# dump is never changed.
+ROMFS_APPLY_NEW = r"""int Dump::apply_romfs_mod(const std::filesystem::path &dir) {
+    int replaced = 0;
+    std::vector<std::pair<std::string, std::filesystem::path>> added;
+    std::error_code ec;
+    for (auto &e : std::filesystem::recursive_directory_iterator(dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        std::string rel = std::filesystem::relative(e.path(), dir, ec).generic_string();
+        uint64_t size = e.file_size(ec);
+        if (replace_romfs_file(rel, {level5::Piece{size, {}, ~0ull, e.path().string()}})) replaced++;
+        else added.push_back({rel, e.path()});
+    }
+    if (!added.empty()) {
+        int n = add_romfs_files(added);
+        LOG("mods: %d new RomFS files added", n);
+        for (auto &[rel, host] : added) // look each one up the way the game does, through read_romfs
+            if (!romfs_lookup_check(rel)) LOG("mods: %s was added but doesn't look up", rel.c_str());
+        replaced += n;
+    }
+    return replaced;
+}
+
+namespace {
+// the RomFS path hash (3dbrew "RomFS"): parent directory entry offset and UTF-16 name
+uint32_t romfs_hash(uint32_t parent, const std::u16string &name) {
+    uint32_t h = parent ^ 123456789u;
+    for (char16_t c : name) h = ((h >> 5) | (h << 27)) ^ uint32_t(c);
+    return h;
+}
+} // namespace
+
+bool Dump::romfs_lookup_check(const std::string &rel) {
+    constexpr uint32_t NONE = 0xFFFFFFFF;
+    uint8_t h[0x28];
+    if (read_romfs(0, h, sizeof h) != sizeof h) return false;
+    auto rd = [&](uint64_t at) { uint8_t b[4]; read_romfs(at, b, 4); return u32(b); };
+    auto name_at = [&](uint64_t at, uint32_t len) {
+        std::vector<uint8_t> b(len);
+        read_romfs(at, b.data(), len);
+        std::u16string s;
+        for (uint32_t i = 0; i + 1 < len; i += 2) s += char16_t(b[i] | (b[i + 1] << 8));
+        return s;
+    };
+    auto widen = [](const std::string &s) { std::u16string w; for (unsigned char c : s) w += char16_t(c); return w; };
+    uint32_t d = 0;
+    size_t from = 0, slash;
+    while (true) {
+        slash = rel.find('/', from);
+        bool last = slash == std::string::npos;
+        std::u16string part = widen(rel.substr(from, last ? std::string::npos : slash - from));
+        uint64_t hash_off = u32(h + (last ? 0x14 : 0x04)), buckets = u32(h + (last ? 0x18 : 0x08)) / 4;
+        uint64_t meta = u32(h + (last ? 0x1C : 0x0C));
+        uint32_t fixed = last ? 0x20 : 0x18, next = last ? 0x18 : 0x10;
+        uint32_t e = rd(hash_off + 4 * (romfs_hash(d, part) % buckets));
+        for (int guard = 0; e != NONE && guard < 100000; guard++, e = rd(meta + e + next))
+            if (rd(meta + e) == d && name_at(meta + e + fixed, rd(meta + e + fixed - 4)) == part) break;
+        if (e == NONE) return false;
+        if (last) return true;
+        d = e;
+        from = slash + 1;
+    }
+}
+
+int Dump::add_romfs_files(const std::vector<std::pair<std::string, std::filesystem::path>> &files) {
+    std::lock_guard lk(read_lock_);
+    if (!index_romfs()) return 0;
+    constexpr uint32_t NONE = 0xFFFFFFFF;
+    std::vector<uint8_t> h = header_patch_;
+    if (h.empty()) {
+        h.resize(0x28);
+        read_at(romfs_offset_, h.data(), h.size());
+    }
+    if (u32(&h[0]) != 0x28) {
+        LOG("mods: unexpected RomFS header; new files not added");
+        return 0;
+    }
+    const uint32_t dir_buckets = u32(&h[0x08]) / 4, file_buckets = u32(&h[0x18]) / 4;
+    if (!dir_buckets || !file_buckets) return 0;
+    std::vector<uint8_t> dirs = dir_meta_;
+    if (dirs.empty()) {
+        dirs.resize(u32(&h[0x10]));
+        read_at(romfs_offset_ + u32(&h[0x0C]), dirs.data(), dirs.size());
+    }
+    auto put32 = [](std::vector<uint8_t> &t, size_t at, uint32_t v) { std::memcpy(&t[at], &v, 4); };
+    auto name_of = [](const std::vector<uint8_t> &t, uint32_t at, uint32_t len) {
+        std::u16string s;
+        for (uint32_t i = 0; i + 1 < len && at + i + 1 < t.size(); i += 2) s += char16_t(t[at + i] | (t[at + i + 1] << 8));
+        return s;
+    };
+    auto widen = [](const std::string &s) {
+        std::u16string w;
+        for (unsigned char c : s) w += char16_t(c);
+        return w;
+    };
+    // the hash must match the game's: check one original file against the original table
+    if (header_patch_.empty() && file_meta_.size() >= 0x20) {
+        std::vector<uint8_t> table(file_buckets * 4);
+        read_at(romfs_offset_ + u32(&h[0x14]), table.data(), table.size());
+        uint32_t b = romfs_hash(u32(&file_meta_[0]), name_of(file_meta_, 0x20, u32(&file_meta_[0x1C]))) % file_buckets;
+        uint32_t f = u32(&table[b * 4]);
+        for (int guard = 0; f != 0 && f != NONE && guard < 100000; guard++) f = u32(&file_meta_[f + 0x18]);
+        if (f != 0) {
+            LOG("mods: RomFS hash check failed; new files not added");
+            return 0;
+        }
+    }
+    auto append = [&](std::vector<uint8_t> &t, size_t fixed, const std::u16string &n) {
+        uint32_t at = uint32_t(t.size()), len = uint32_t(n.size() * 2);
+        t.resize(at + fixed + ((len + 3) & ~3u), 0);
+        put32(t, at + fixed - 4, len);
+        for (size_t i = 0; i < n.size(); i++) t[at + fixed + 2 * i] = uint8_t(n[i]), t[at + fixed + 2 * i + 1] = uint8_t(n[i] >> 8);
+        return at;
+    };
+    int added = 0;
+    std::error_code ec;
+    for (auto &[rel, host] : files) {
+        if (std::any_of(rel.begin(), rel.end(), [](unsigned char c) { return c >= 0x80; })) {
+            LOG("mods: %s: only ASCII names can be added", rel.c_str());
+            continue;
+        }
+        uint64_t size = std::filesystem::file_size(host, ec);
+        if (ec) continue;
+        uint32_t d = 0;
+        size_t from = 0, slash;
+        while ((slash = rel.find('/', from)) != std::string::npos) {
+            std::u16string part = widen(rel.substr(from, slash - from));
+            from = slash + 1;
+            uint32_t c = u32(&dirs[d + 0x08]);
+            while (c != NONE && name_of(dirs, c + 0x18, u32(&dirs[c + 0x14])) != part) c = u32(&dirs[c + 0x04]);
+            if (c == NONE) {
+                c = append(dirs, 0x18, part);
+                put32(dirs, c + 0x00, d);
+                put32(dirs, c + 0x04, u32(&dirs[d + 0x08]));
+                put32(dirs, c + 0x08, NONE);
+                put32(dirs, c + 0x0C, NONE);
+                put32(dirs, c + 0x10, NONE);
+                put32(dirs, d + 0x08, c);
+            }
+            d = c;
+        }
+        uint32_t f = append(file_meta_, 0x20, widen(rel.substr(from)));
+        put32(file_meta_, f + 0x00, d);
+        put32(file_meta_, f + 0x04, u32(&dirs[d + 0x0C]));
+        put32(dirs, d + 0x0C, f);
+        uint64_t start = (romfs_size_ + 15) & ~uint64_t(15), data_off = start - file_data_offset_;
+        std::memcpy(&file_meta_[f + 0x08], &data_off, 8);
+        std::memcpy(&file_meta_[f + 0x10], &size, 8);
+        replacements_.push_back({start, size, {level5::Piece{size, {}, ~0ull, host.string()}}, {}});
+        romfs_size_ = start + size;
+        file_index_[rel] = f;
+        added++;
+    }
+    if (!added) return 0;
+    // hash chains, rebuilt for every entry (bucket counts unchanged)
+    std::vector<uint8_t> dir_hash(dir_buckets * 4, 0xFF), file_hash(file_buckets * 4, 0xFF);
+    for (uint32_t at = 0; at + 0x18 <= dirs.size();) {
+        uint32_t len = u32(&dirs[at + 0x14]);
+        uint32_t b = romfs_hash(u32(&dirs[at]), name_of(dirs, at + 0x18, len)) % dir_buckets;
+        put32(dirs, at + 0x10, u32(&dir_hash[b * 4]));
+        put32(dir_hash, b * 4, at);
+        at += 0x18 + ((len + 3) & ~3u);
+    }
+    for (uint32_t at = 0; at + 0x20 <= file_meta_.size();) {
+        uint32_t len = u32(&file_meta_[at + 0x1C]);
+        uint32_t b = romfs_hash(u32(&file_meta_[at]), name_of(file_meta_, at + 0x20, len)) % file_buckets;
+        put32(file_meta_, at + 0x18, u32(&file_hash[b * 4]));
+        put32(file_hash, b * 4, at);
+        at += 0x20 + ((len + 3) & ~3u);
+    }
+    // nn::fs ignores the header's table offsets: it reads the tables back to back after the
+    // header, using only their sizes. So they stay contiguous from 0x28 (served from memory), and
+    // file data the grown tables now cover is moved to the end.
+    std::vector<uint8_t> prefix;
+    auto place = [&](const std::vector<uint8_t> &t, size_t field) {
+        uint64_t off = 0x28 + prefix.size();
+        put32(h, field, uint32_t(off));
+        put32(h, field + 4, uint32_t(t.size()));
+        prefix.insert(prefix.end(), t.begin(), t.end());
+        prefix.resize((prefix.size() + 3) & ~size_t(3), 0);
+        return off;
+    };
+    place(dir_hash, 0x04);
+    place(dirs, 0x0C);
+    place(file_hash, 0x14);
+    const uint64_t meta_at = 0x28 + prefix.size();
+    put32(h, 0x1C, uint32_t(meta_at));
+    put32(h, 0x20, uint32_t(file_meta_.size()));
+    const uint64_t data_at = (meta_at + file_meta_.size() + 15) & ~uint64_t(15);
+    int moved = 0;
+    for (uint32_t at = 0; at + 0x20 <= file_meta_.size();) {
+        uint32_t len = u32(&file_meta_[at + 0x1C]);
+        uint64_t data, size;
+        std::memcpy(&data, &file_meta_[at + 0x08], 8);
+        std::memcpy(&size, &file_meta_[at + 0x10], 8);
+        uint64_t abs = file_data_offset_ + data;
+        if (size && abs < data_at && abs < original_size_) { // under the grown tables: move it
+            uint64_t start = (romfs_size_ + 15) & ~uint64_t(15);
+            replacements_.push_back({start, size, {level5::Piece{size, {}, abs, {}}}, {}});
+            romfs_size_ = start + size;
+            abs = start;
+            moved++;
+        }
+        uint64_t rel = abs - data_at;
+        std::memcpy(&file_meta_[at + 0x08], &rel, 8);
+        at += 0x20 + ((len + 3) & ~3u);
+    }
+    if (romfs_size_ > 0xFFFFFFFFull) LOG("mods: RomFS is past 4 GiB after adding files");
+    if (moved) LOG("mods: %d RomFS files moved to make room for the new entries", moved);
+    put32(h, 0x24, uint32_t(data_at));
+    file_data_offset_ = data_at;
+    file_meta_offset_ = meta_at; // served from file_meta_ from now on
+    meta_prefix_ = std::move(prefix);
+    header_patch_ = h;
+    dir_meta_ = std::move(dirs);
+    return added;
+}"""
+
+ROMFS_LOOP_OLD = """        if (at >= file_meta_offset_ && at < meta_end) {"""
+
+ROMFS_LOOP_NEW = """        const uint64_t prefix_end = 0x28 + meta_prefix_.size();
+        if (!meta_prefix_.empty() && at >= 0x28 && at < prefix_end) { // rebuilt tables (added files)
+            n = std::min(end, prefix_end) - at;
+            std::memcpy(dst, meta_prefix_.data() + (at - 0x28), n);
+        } else if (!meta_prefix_.empty() && at < 0x28 && end > 0x28) {
+            n = 0x28 - at;
+            read_at(romfs_offset_ + at, dst, n);
+        } else if (at >= file_meta_offset_ && at < meta_end) {"""
+
+ROMFS_READ_OLD = """        dst += n, at += n;
+    }
+    return size;
+}"""
+
+ROMFS_READ_NEW = """        dst += n, at += n;
+    }
+    if (offset < header_patch_.size()) // added files: the header points at the moved tables
+        std::memcpy(out, header_patch_.data() + offset, size_t(std::min<uint64_t>(size, header_patch_.size() - offset)));
+    return size;
+}"""
+
+
+ROMFS_TIMED_OLD = """uint64_t Dump::read_romfs(uint64_t offset, void *out, uint64_t size) {
+    if (offset >= romfs_size_) return 0;"""
+
+# With SM3DL_FLIGHT_LOG=1, logs RomFS reads that are slow (>= 5 ms) or large
+# (>= 256 KiB) with the file they hit, to find in-game stalls caused by loading.
+ROMFS_TIMED_NEW = """static bool romfs_read_log() {
+    static const bool on = [] { const char *v = std::getenv("SM3DL_FLIGHT_LOG"); return v && *v == '1'; }();
+    return on;
+}
+
+std::string Dump::romfs_name_at(uint64_t offset) {
+    for (uint32_t at = 0; at + 0x20 <= file_meta_.size();) {
+        uint32_t len = 0;
+        std::memcpy(&len, &file_meta_[at + 0x1C], 4);
+        uint64_t data = 0, size = 0;
+        std::memcpy(&data, &file_meta_[at + 0x08], 8);
+        std::memcpy(&size, &file_meta_[at + 0x10], 8);
+        uint64_t abs = file_data_offset_ + data;
+        if (offset >= abs && offset < abs + size) {
+            std::string name;
+            for (uint32_t i = 0; i + 1 < len && at + 0x20 + i + 1 < file_meta_.size(); i += 2)
+                name += char(file_meta_[at + 0x20 + i]);
+            return name;
+        }
+        at += 0x20 + ((len + 3) & ~3u);
+    }
+    return "?";
+}
+
+uint64_t Dump::read_romfs(uint64_t offset, void *out, uint64_t size) {
+    if (!romfs_read_log()) return read_romfs_untimed(offset, out, size);
+    auto t0 = std::chrono::steady_clock::now();
+    uint64_t r = read_romfs_untimed(offset, out, size);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ms >= 5.0 || size >= 256 * 1024)
+        LOG("romfs read: %s +%#llx, %llu bytes, %.1f ms%s", romfs_name_at(offset).c_str(),
+            (unsigned long long)offset, (unsigned long long)size, ms, offset >= original_size_ ? " (mod/moved data)" : "");
+    return r;
+}
+
+uint64_t Dump::read_romfs_untimed(uint64_t offset, void *out, uint64_t size) {
+    if (offset >= romfs_size_) return 0;"""
+
+
+def romfs_add_files(src):
+    edit(src / "dump.h", lambda s: replace_exact(
+        s, "    bool index_romfs();", ROMFS_ADD_DECL))
+    edit(src / "dump.h", lambda s: replace_exact(
+        s, "    uint64_t read_romfs(uint64_t offset, void *out, uint64_t size);",
+        "    uint64_t read_romfs(uint64_t offset, void *out, uint64_t size);\n"
+        "    uint64_t read_romfs_untimed(uint64_t offset, void *out, uint64_t size);\n"
+        "    std::string romfs_name_at(uint64_t offset);"))
+    edit(src / "dump.cpp", lambda s: replace_exact(
+        s.replace('#include <algorithm>', '#include <algorithm>\n#include <chrono>\n#include <cstdlib>', 1),
+        ROMFS_TIMED_OLD, ROMFS_TIMED_NEW))
+    edit(src / "dump.cpp", lambda s: replace_exact(replace_exact(
+        s, ROMFS_APPLY_OLD, ROMFS_APPLY_NEW), ROMFS_READ_OLD, ROMFS_READ_NEW))
+    edit(src / "dump.cpp", lambda s: replace_exact(s, ROMFS_LOOP_OLD, ROMFS_LOOP_NEW))
+
+
 def frontend(source):
     source = source.replace('#include <cstdio>', '#include <cstdio>\n#include <cmath>')
     source = source.replace('#include "settings.h"\n',
@@ -2209,6 +2539,7 @@ def prepare(upstream, output, experimental_geometry=True, coherent_geometry=Fals
         if (name != ".code") continue;''').replace(
         "    romfs_offset_ = game.romfs_offset",
         "    exefs_files_ = std::move(game.exefs_files);\n    romfs_offset_ = game.romfs_offset"))
+    romfs_add_files(src)
     edit(src / "hle/gsp.cpp", lambda source: source.replace(
         "    } lcd[2];", "    } lcd[2];\n    std::array<uint32_t, 3> left_eye{};\n    std::array<uint32_t, 3> right_eye{};").replace(
         '            if (static const bool hold = std::getenv("YW2_GPU_HOLD_CPU") != nullptr; hold) {',
