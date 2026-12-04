@@ -99,6 +99,8 @@ struct Config {
     float far_max = env_float("SM3DL_FLIGHT_FAR_MAX", 2.0f);
     // vertical clip margin added for the climb, at most this much
     float climb_margin = env_float("SM3DL_FLIGHT_CLIMB_MARGIN", 500.0f);
+    // testing: keep this item in the reserve slot (3 = Super Leaf); 0 = off
+    int test_stock = int(env_float("SM3DL_TEST_STOCK", 0.0f));
 };
 
 const Config &config() {
@@ -167,6 +169,7 @@ struct State {
     int keep_count = 0;
     bool keep_player = false; // the current KeepOn update is testing the player
     uint32_t clip_view = 0;   // view holder of the clip test in progress (debug log)
+    bool clip_far_game = true; // the game's own far-test flag (r2) for the clip test in progress
     bool far_logged = false;
     uint32_t off_logged[KEEP_MAX] = {}; // debug: KeepOn boxes already logged as off
     int off_count = 0;
@@ -548,6 +551,23 @@ void p_meter_hud_update(Ctx *ctx, uint32_t ret) {
     set_text(ctx, counter, ret);
 }
 
+// star state S = [form holder+84] (changeToStar 0x2cf824 reaches it as
+// [[[x+40]+116]+84]); the form holder is found the same way as power_up_any:
+// [[player+40]+116] if that holds a valid form, else [player+116]
+uint32_t star_state() {
+    uint32_t player = game_player();
+    if (!player) return 0;
+    uint32_t holder = chain(player, {40, 116});
+    if (!(holder && readable(holder + 64, 4) && readable(rd32(holder + 64), 4) && rd32(rd32(holder + 64)) <= 16))
+        holder = chain(player, {116});
+    return holder ? chain(holder, {84}) : 0;
+}
+
+bool star_active() {
+    uint32_t star = star_state();
+    return star && readable(star + 25, 1) && rd8(star + 25) != 0;
+}
+
 // once per frame from the ground move controller
 extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
     HOOK_TIMER;
@@ -609,11 +629,12 @@ extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
         FLOG("move kind %u (P-meter %.2f)", kind, g.pmeter);
         last_kind = kind;
     }
-    bool dashing = kind == 2 || kind == 4;
+    // kinds: 0 Walk, 1 Run, 2 Dash, 3 DashSuperStar (running with a star), 4 DashStart
+    bool dashing = kind == 2 || kind == 3 || kind == 4;
     double before = g.pmeter;
-    // only Tanooki forms build P: any other form empties the meter, which also
-    // hides the HUD and stops the P sound
-    if (!config().any_form && !is_tanooki(power_up_any(0)))
+    // only Tanooki forms (or any form with a star) build P: otherwise the meter
+    // empties, which also hides the HUD and stops the P sound
+    if (!config().any_form && !is_tanooki(power_up_any(0)) && !star_active())
         g.pmeter = 0.0;
     else if (dashing)
         g.pmeter += dt / PMETER_FILL;
@@ -898,6 +919,7 @@ extern "C" uint32_t sm3dl_flight_switch_keep(uint32_t area, uint32_t inside) {
 extern "C" uint32_t sm3dl_flight_clip_far(uint32_t far_test, uint32_t view_holder, uint32_t) {
     HOOK_TIMER;
     g.clip_view = view_holder;
+    g.clip_far_game = far_test != 0;
     if (!aloft_now()) return far_test;
     if (config().log && !g.far_logged && readable(view_holder, 4)) {
         uint32_t view = rd32(view_holder);
@@ -972,7 +994,11 @@ extern "C" uint32_t sm3dl_flight_clip(uint32_t info, uint32_t clipped) {
     }
     uint32_t result = clipped;
     const bool aloft = have_depth && aloft_now();
-    const bool past_far = aloft && radius < BIG_RADIUS && depth > far_aloft(view) + radius;
+    // only actors the game itself would distance-cull: it skips the far test for
+    // an actor whose ViewId flag is on (Mario is in its ViewCtrlArea). 4-1's sky
+    // bonus (ViewId 50: every coin, trampoline and the cloud) is seen from far
+    // away, so ignoring that flag hid it all while aloft.
+    const bool past_far = aloft && g.clip_far_game && radius < BIG_RADIUS && depth > far_aloft(view) + radius;
     if (!clipped && past_far) {
         result = 1;
         ++g.clip_far_count;
@@ -1003,7 +1029,9 @@ namespace {
 constexpr uint32_t FLIGHT_NAME = 0x472f80;     // "Flight\0" in the spare page after .bss
 constexpr uint32_t FALLSLOWLY_NAME = 0x1b8edc; // the game's own "FallSlowly" string
 constexpr uint32_t FALL_NAME = 0x2592d4;       // the game's own "Fall" string
-constexpr uint32_t FALLSLOWLY_VTBL = 0x3d1100; // FallSlowly action vtable
+// FallSlowly action vtable pointer as stored in the object (ctor 0x1b9054 loads
+// it from 0x1b907c). 0x3d1100 is 3 entries in (the update/start slots), not the vptr.
+constexpr uint32_t FALLSLOWLY_VTBL = 0x3d10f4;
 constexpr uint32_t SAFESTRING_VTBL = 0x3d9c3c; // sead::SafeString vtable, as in 0x1b8e70
 
 bool flight_anim_ok() {
@@ -1099,10 +1127,11 @@ extern "C" void sm3dl_flight_anim_air(Ctx *ctx, uint32_t ret) {
             FLOG("anim: Flight (state %08x)", state);
         }
     } else if (!want && anim_state == state && state) {
-        bool slow = readable(state, 4) && rd32(state) == FALLSLOWLY_VTBL;
+        uint32_t vt = readable(state, 4) ? rd32(state) : 0;
+        bool slow = vt == FALLSLOWLY_VTBL;
         play_anim(ctx, state, slow ? FALLSLOWLY_NAME : FALL_NAME, ret);
         anim_state = 0;
-        FLOG("anim: %s", slow ? "FallSlowly" : "Fall");
+        FLOG("anim: %s (state %08x vtable %08x)", slow ? "FallSlowly" : "Fall", state, vt);
     }
 }
 
@@ -1207,4 +1236,85 @@ extern "C" void sm3dl_frame_out(Ctx *ctx) {
         FLOG("frame out: pushed %.1f (%.0f behind), %d copies:%s", move, std::fabs(need), n, list);
     }
     wr32(self + 100, 0xffffffffu); // the branch adds 1: count back to 0
+}
+
+// Star timer, 0x19f6ec `sub r1, r0, #1` in the star update 0x19f67c: r4 = star
+// state S = [[[player+40]+116]+84], r0 = ticks left ([S+28]). P stretches the
+// star: each tick adds p/(1+p) to an accumulator and each whole unit cancels one
+// tick's decrement, so at a steady P the star lasts T*(1+p): half P = 1.5x,
+// full P the whole time = 2x. Never at 15, where the game plays the power-down
+// warning, or it would play twice.
+extern "C" void sm3dl_star_tick(Ctx *ctx) {
+    HOOK_TIMER;
+    if (!config().enabled) return;
+    uint32_t star = ctx->r[4];
+    static bool warned = false, seen = false;
+    if (!seen) FLOG("star tick hook running (S %08x)", star);
+    seen = true;
+    if (star != star_state()) {
+        if (!warned) FLOG("star tick: S %08x is not the player's (%08x), ignored", star, star_state());
+        warned = true;
+        return;
+    }
+    static double acc = 0.0;
+    static uint32_t last = 0, ticks = 0, extended = 0;
+    uint32_t left = ctx->r[0];
+    if (left > last + 1) { // a new star (or a second one grabbed)
+        if (ticks) FLOG("star ended: %u ticks, %u added by P", ticks, extended);
+        FLOG("star start: %u ticks, P-meter %.2f", left, g.pmeter);
+        acc = 0.0; ticks = extended = 0;
+    }
+    ++ticks;
+    double p = std::clamp(g.pmeter, 0.0, 1.0);
+    acc += p / (1.0 + p);
+    if (acc >= 1.0 && left > 16) {
+        acc -= 1.0;
+        ctx->r[0] = left + 1; // this tick's decrement leaves the timer where it was
+        ++extended;
+    }
+    last = ctx->r[0] - 1;
+    if (last == 0) {
+        FLOG("star ended: %u ticks, %u added by P", ticks, extended);
+        ticks = extended = 0;
+    }
+}
+
+// ---- testing: fixed reserve item -------------------------------------------
+// The reserve (touch-screen) item is PlayerRecord+8 (1 Super Mushroom, 2 Fire
+// Flower, 3 Super Leaf, 4 statue leaf, 5 Boomerang Flower, 6 P-Wing). Using it
+// sets the record to 0 and the button (ButtonItemStock) to its NoItem nerve,
+// which it only leaves through ButtonItemStock_setGot. With SM3DL_TEST_STOCK set,
+// the NoItem exe 0x35e734 (r1 = nerve keeper, [r1] = button) refills it after
+// TEST_STOCK_DELAY frames the way a stocked pickup does, through the ItemStocker's
+// got handler 0x255c78 (record, setGot 0x1589e8, then the item flies into the
+// slot; setting the record and setGot alone left the button stuck in Got).
+namespace {
+constexpr uint32_t GET_SCENE_OBJ = 0x2775c0;  // (id); the ItemStocker is id 18, minus 8
+constexpr uint32_t STOCKER_GOT = 0x255c78;    // (stocker, item, &world pos, 0), as the pickups call it
+constexpr uint32_t BUTTON_ITEM_STOCK_VTBL = 0x3c9d48; // stored by its ctor 0x158a08
+constexpr int TEST_STOCK_DELAY = 30; // game frames empty before the refill (1 s)
+} // namespace
+
+extern "C" void sm3dl_test_stock(Ctx *ctx, uint32_t ret) {
+    const int item = config().test_stock;
+    if (item <= 0 || item > 6) return;
+    if (!readable(ctx->r[1], 4)) return;
+    uint32_t button = rd32(ctx->r[1]);
+    if (!readable(button, 64) || rd32(button) != BUTTON_ITEM_STOCK_VTBL) return; // the exe is shared
+    static uint32_t last_button = 0;
+    static int empty_frames = 0;
+    if (button != last_button) { last_button = button; empty_frames = 0; }
+    if (++empty_frames < TEST_STOCK_DELAY) return;
+    empty_frames = 0;
+    // the full pickup path: record, button "Got", and the item flying into the
+    // slot (that animation is what moves the button on to Get / Wait)
+    uint32_t stocker = guest_call(ctx, GET_SCENE_OBJ, ret, 18);
+    if (stocker) stocker -= 8;
+    uint32_t player = game_player();
+    if (!stocker || !readable(stocker + 12, 4) || rd32(stocker + 12) != button || !player) {
+        FLOG("test: reserve refill skipped (stocker %08x, button %08x)", stocker, button);
+        return;
+    }
+    guest_call(ctx, STOCKER_GOT, ret, stocker, uint32_t(item), rd32(player + 20) + 4, 0);
+    FLOG("test: reserve refilled with item %d (button %08x)", item, button);
 }

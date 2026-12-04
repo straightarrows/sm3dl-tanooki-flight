@@ -3,7 +3,7 @@
 All addresses are guest addresses (code.bin is loaded at 0x100000).
 
 ## Tanooki float = player action "FallSlowly"
-- Vtable 0x3d1100: [0] 0x2592e0, [1] **0x1b8ef0 update**, [2] **0x1b8e5c start**, [3] 0x258b1c, [4] 0x1b8c20 (re-orients velocity to gravity)
+- Vtable pointer stored in the object: **0x3d10f4** (ctor 0x1b9048 writes it from literal 0x1b907c). Slots: +12 0x2592e0, +16 **0x1b8ef0 update**, +20 **0x1b8e5c start**, +24 0x258b1c, +28 0x1b8c20 (re-orients velocity to gravity). (Earlier notes said "vtable 0x3d1100"; that is the +12 slot, so comparing [state] with 0x3d1100 never matched.)
 - `state` (r0 / r4) fields:
   - +4: player holder. [holder+0] = actor, [holder+16] = input object, [holder+20] = gravity source
   - +76: set on start from const field 168
@@ -90,6 +90,11 @@ All addresses are guest addresses (code.bin is loaded at 0x100000).
   (radius + climb). Build 12 log: 1-1's high coins (radius 60, ~8150 1520 -11900)
   failed only vertically, side y ~1.9-2.0, horizontal mostly < 1.
 
+- ViewId flags are a far-cull exemption, not a hide (decomp 0x1c2ad8 updateViewIdFlags): the clip judge 0x1d4034 sets r2 = 0 (no far test) when the actor's [[info+24]] ViewId flag byte is 1. The in-flight far test in sm3dl_flight_clip ignored that and hid 4-1's sky bonus (UpUpLandStageMap1: every coin, Trampoline4x4M and CloudBonusWideStep has ViewId 50, box ViewCtrlArea l_id 22 at 17150 2200 10650 scale 10, i.e. y 2200..12200) while aloft. Since the trampolines do not run the ground hook and short cloud hops stay inside the air hold, Mario can stay "aloft" there for a long time after a flight. Fix: the clip_far hook stores the game's r2 (g.clip_far_game) and the mod's far test only applies when it was set.
+- Area boxes (AreaShapeCube, ShapeModelNo 0) are bottom-anchored: y in [pos.y, pos.y + 1000*scale_y], x/z within +/-500*scale.
+
+- Reserve item (testing, SM3DL_TEST_STOCK=n in Play-FlightDebug.cmd): stock = PlayerRecord+8 (getter 0x2748f4, setter 0x176b5c clamps 0..6; 3 = Super Leaf). The touch button ButtonItemStock (vtable 0x3c9d48, ctor 0x158a08, +60 enabled) keeps its own nerve: after use it sits in NoItem (exe 0x35e734 `bx lr`, shared; r1 = keeper, [r1] = host) and only leaves it via setGot 0x1589e8 (nerve 0x3f10cc), called by the ItemStocker got handler 0x255c78. Writing the record alone does not refill the button, and record + setGot leaves it stuck in Got (it waits for the ItemStocker's fly-in). The test hook calls the full got handler 0x255c78(stocker, item, &pos, 0) from the NoItem exe after 30 frames; stocker = getSceneObj 0x2775c0(18) - 8, its +12 is the button.
+
 ## Animation extraction (Blender)
 - `tools/szs_extract.py` unpacks the Yaz0+NARC .szs archives; `tools/cgfx.py` reads CGFX skeletons, meshes and skeletal anims (all 7 curve key encodings).
 - `tools/blender_fallslowly.py [anim] [out.blend]` builds TanookiMario (body + tail bone-parented to Hip) with the anim as actions. Output: `re/anim/TanookiMario_FallSlowly.blend`, 10 frames @60fps, looping.
@@ -105,7 +110,7 @@ All addresses are guest addresses (code.bin is loaded at 0x100000).
 - CGFX DICT is a patricia tree: bit b = name[b>>3] >> (b&7) & 1; descend while child refbit < parent refbit; root refbit 0xffffffff. `tools/cgfx_dict.py` rebuilds every game DICT byte-identically.
 - CANM header 0x28: +8 name, +0x10 loop, +0x14 frames, +0x18 member count, +0x1c member DICT. Bone member 0x34: flags, +4 name, +8 type 5, 10 slots at +0xc, flag bit (6+i) = slot i constant. Curve: start, end, 0, 4, nseg, seg ptr. Segment flags 0x8 = hermite, float keys (f, v, in, out).
 - FallSlowly start 0x1b8e5c plays its anim by name: r2 = "FallSlowly" (0x1b8edc), SafeString {0x3d9c3c, name} at sp, player = [[state+4]+4], call [vtbl+8](player, sp).
-- Hooks: 0x1b8e80 (str r2,[sp,#4]) swaps the name for "Flight" (written at 0x472f80) while the flight window is open. During flight Mario is mostly in the jump/fall states, not FallSlowly, so the switching runs at the end of the shared air control (0x259134/0x259164, r4 = any air state): it calls the player method [vtbl+8](player, SafeString) with "Flight" when the window opens or the air state changes, and with "FallSlowly" (state vtable 0x3d1100) or "Fall" (0x2592d4) when it closes. SafeString goes below sp and all registers are restored. The first call logs the method address ("anim: player .. play method .."). `SM3DL_FLIGHT_ANIM=0` turns it off; it is also off if the mod .szs is missing.
+- Hooks: 0x1b8e80 (str r2,[sp,#4]) swaps the name for "Flight" (written at 0x472f80) while the flight window is open. During flight Mario is mostly in the jump/fall states, not FallSlowly, so the switching runs at the end of the shared air control (0x259134/0x259164, r4 = any air state): it calls the player method [vtbl+8](player, SafeString) with "Flight" when the window opens or the air state changes, and with "FallSlowly" (state vptr 0x3d10f4; was wrongly 0x3d1100 until the build after 3-4's barrier fix, so a held-A fall out of flight played "Fall" while falling slowly) or "Fall" (0x2592d4) when it closes. SafeString goes below sp and all registers are restored. The first call logs the method address ("anim: player .. play method .."). `SM3DL_FLIGHT_ANIM=0` turns it off; it is also off if the mod .szs is missing.
 
 ## P sound (power-meter buzz)
 - `tools/build_p_sound.py` writes `dist/userdata/mods/0004000000053f00/romfs/SoundData/RedPepperSound.bcsar` from re/full's copy and C:\Users\forma\Downloads\power-meter.mp3 (as power-meter.wav, 22050 Hz mono). It finds a seamless loop (~0.53 s, about 4 wobbles of the buzz), encodes it to DSP-ADPCM (8032 bytes), then:
