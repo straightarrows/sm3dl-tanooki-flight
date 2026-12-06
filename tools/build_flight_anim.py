@@ -44,12 +44,13 @@ def load_edits(path):
     import json
     return json.load(open(path)) if os.path.exists(path) else {}
 # pose of the archive being built (set by build()): procedural sway (TUCK) + baked Blender keys
-TUCK, BAKED, POSED = {}, {}, set()
+TUCK, BAKED, POSED, FRAMES = {}, {}, set(), None
 
 
-def use_pose(name, tuck, baked):
-    global NEW, TUCK, BAKED, POSED
-    NEW, TUCK, BAKED, POSED = name, tuck, baked, set(tuck) | set(baked)
+def use_pose(name, tuck, baked, frames=None):
+    """frames: the new anim's own length (None = FallSlowly's)."""
+    global NEW, TUCK, BAKED, POSED, FRAMES
+    NEW, TUCK, BAKED, POSED, FRAMES = name, tuck, baked, set(tuck) | set(baked), frames
 
 
 def replaced_slots(bone):
@@ -314,7 +315,7 @@ def add_anim(data, legs):
     if any(n == NEW for n, _, _ in anims):
         raise SystemExit(f'{NEW.decode()} is already in this file')
     base = next(a for n, _, a in anims if n == BASE)
-    frames = c.f32(base + 0x14)
+    frames = float(FRAMES or c.f32(base + 0x14))
     w = Writer(data)
 
     members = c.ptr(base + 0x1c)
@@ -332,6 +333,7 @@ def add_anim(data, legs):
     w.ptr(hdr + 8, name)
     w.ptr(hdr + 0xc, c.ptr(base + 0xc))
     w.ptr(hdr + 0x1c, members)
+    w.f32(hdr + 0x14, frames)
     w.u32(hdr + 0x20, 0)  # no user data
     w.u32(hdr + 0x24, 0)
 
@@ -353,7 +355,10 @@ def check(data, legs):
     for nd in nodes[1:]:
         assert D.lookup(nodes, nd[3])[3] == nd[3], nd[3]
     new, base = c.skeletal_anim(NEW.decode()), c.skeletal_anim(BASE.decode())
-    assert new['frames'] == base['frames'] and new['loop'] == base['loop']
+    assert new['frames'] == (FRAMES or base['frames']) and new['loop'] == base['loop']
+    if FRAMES:  # own length: every animated member must be rebuilt, or it would keep FallSlowly's timing
+        timed = {n for n, tr in new['bones'].items() if not all(isinstance(v, float) for v in tr.values())}
+        assert timed <= POSED, timed - POSED
     assert set(new['bones']) == set(base['bones'])
     assert not legs or set(BAKED) <= set(new['bones']), set(BAKED) - set(new['bones'])
     for bone, tr in new['bones'].items():
@@ -379,11 +384,11 @@ def build(szs, inner, poses):
     img = narc_files(narc)[0][b'GMIF'][0] + 8
     a, b = fat[idx]
     cg = narc[img + a:img + b]
-    for name, tuck, baked in poses:
-        use_pose(name, tuck, baked)
+    for pose in poses:
+        use_pose(*pose)
         cg = add_anim(cg, bool(POSED))
-    for name, tuck, baked in poses:  # check each after all are in
-        use_pose(name, tuck, baked)
+    for pose in poses:  # check each after all are in
+        use_pose(*pose)
         n = check(cg, bool(POSED))
     narc2 = narc_replace(narc, idx, cg)
     assert yaz0(yaz0_compress(narc2[:4096])) == narc2[:4096]

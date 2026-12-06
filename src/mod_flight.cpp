@@ -101,6 +101,8 @@ struct Config {
     float climb_margin = env_float("SM3DL_FLIGHT_CLIMB_MARGIN", 500.0f);
     // testing: keep this item in the reserve slot (3 = Super Leaf); 0 = off
     int test_stock = int(env_float("SM3DL_TEST_STOCK", 0.0f));
+    // testing: star coins added to the save slot once (see sm3dl_test_star_coins)
+    int test_star_coins = int(env_float("SM3DL_TEST_STAR_COINS", 0.0f));
 };
 
 const Config &config() {
@@ -1099,8 +1101,9 @@ extern "C" uint32_t sm3dl_flight_anim_start(uint32_t state, uint32_t name) {
     if (f) {
         anim_state = state;
         FLOG("anim: Flight (FallSlowly start)");
+        return f;
     }
-    return f ? f : name;
+    return name;
 }
 
 // end of the shared air control (every air state, every frame), after
@@ -1317,4 +1320,38 @@ extern "C" void sm3dl_test_stock(Ctx *ctx, uint32_t ret) {
     }
     guest_call(ctx, STOCKER_GOT, ret, stocker, uint32_t(item), rd32(player + 20) + 4, 0);
     FLOG("test: reserve refilled with item %d (button %08x)", item, button);
+}
+
+// ---- testing: star coins ----------------------------------------------------
+// The save slot's star coin count is a s16 at slot+64, read inline (course
+// unlock check 0x25b754 `ldrsh r0, [r4, #64]`, getter 0x26c268) and capped at
+// 999. With SM3DL_TEST_STAR_COINS=n the world map's unlock check (always the
+// file being played; the getter may also run for every file on the file-select
+// screen) adds n to the stored count the first time it runs; the game saves it with the file. STAR_COIN_MARKER (next to the
+// exe when started from the launcher) records that it was given, so later
+// launches do not add it again. Delete the marker to give another n.
+namespace {
+constexpr const char *STAR_COIN_MARKER = "test_star_coins_given.txt";
+}
+
+extern "C" void sm3dl_test_star_coins(uint32_t slot) {
+    const int add = config().test_star_coins;
+    static bool done = false;
+    if (done || add <= 0 || !readable(slot + 64, 2)) return;
+    done = true;
+    if (FILE *f = std::fopen(STAR_COIN_MARKER, "r")) {
+        std::fclose(f);
+        FLOG("test: star coins already given (%s exists)", STAR_COIN_MARKER);
+        return;
+    }
+    int16_t v;
+    std::memcpy(&v, recomp_mem + slot + 64, 2);
+    const int16_t now = int16_t(std::clamp(int(v) + add, 0, 999));
+    std::memcpy(recomp_mem + slot + 64, &now, 2);
+    if (FILE *f = std::fopen(STAR_COIN_MARKER, "w")) {
+        std::fprintf(f, "SM3DL_TEST_STAR_COINS gave %d star coins (%d -> %d). Delete this file to give them again.\n",
+                     add, int(v), int(now));
+        std::fclose(f);
+    }
+    FLOG("test: star coins %d -> %d (slot %08x)", int(v), int(now), slot);
 }

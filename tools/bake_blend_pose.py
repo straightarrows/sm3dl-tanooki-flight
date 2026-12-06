@@ -5,6 +5,11 @@ Default bones: FootL FootR Spine. Add --tail to also bake the tail (JointRoot Ta
   {bone: {'rx': [radians at game frame 0..N], 'ry': [...], 'rz': [...]}}
 Game frame f is Blender frame f + 1 (see tools/blender_fallslowly.py). Also checks the conversion
 against the game's own FallSlowly data on bones that were not posed.
+
+Whole-anim mode (a new anim with its own length, e.g. Flutter):
+  blender -b re/anim/TanookiMario_Flutter.blend --python tools/bake_blend_pose.py -- --full --frames=48 --out=re/anim/flutter/flutter_pose.json
+bakes every bone FallSlowly animates (body and tail), all slots (rotation, translation, scale),
+over game frames 0..48, and checks the bones it leaves out are at their bind pose.
 """
 import json
 import math
@@ -21,9 +26,12 @@ from flight_pose import LEG_TUCK  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(HERE, '..', 're', 'anim'))
 argv = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
-BONES = argv or ['FootL', 'FootR', 'Spine']
+OPTS = {a.split('=')[0]: (a.split('=', 1) + [''])[1] for a in argv if a.startswith('--') and a != '--tail'}
+argv = [a for a in argv if not a.startswith('--') or a == '--tail']
+FULL = '--full' in OPTS
+BONES = argv or (['--tail'] if FULL else ['FootL', 'FootR', 'Spine'])
 TAIL_BONES = ['JointRoot', 'Tail1', 'Tail2']
-OUT = os.path.join(ROOT, 'flight_pose_edit.json')
+OUT = os.path.abspath(OPTS['--out']) if OPTS.get('--out') else os.path.join(ROOT, 'flight_pose_edit.json')
 C = Matrix(((0, 1, 0, 0), (1, 0, 0, 0), (0, 0, -1, 0), (0, 0, 0, 1)))  # self-inverse
 
 
@@ -60,19 +68,29 @@ def bake(arm_name, cgfx_path, bones, sub=1):
     """{bone: {rx, ry, rz}} at `sub` keys per game frame, plus the conversion error on the bones not baked."""
     arm = bpy.data.objects[arm_name]
     anim = CGFX(cgfx_path).skeletal_anim('FallSlowly')
-    frames = int(anim['frames'])
+    frames = int(OPTS.get('--frames') or anim['frames'])
     sc = bpy.context.scene
-    out = {b: {'rx': [], 'ry': [], 'rz': []} for b in bones}
+    slots = ('rx', 'ry', 'rz')
+    if FULL:  # every animated bone, every slot; the rest must sit at bind
+        bones = [b for b in anim['bones'] if b in arm.pose.bones]
+        slots += ('tx', 'ty', 'tz', 'sx', 'sy', 'sz')
+        rest = [b for b in arm.pose.bones if b.name not in bones]
+    out = {b: {k: [] for k in slots} for b in bones}
     worst, prev = 0.0, {}
     for i in range(frames * sub + 1):
         f = i / sub
         sc.frame_set(int(f) + 1, subframe=f - int(f))
         for b in bones:
-            m = game_local(arm, b)
-            e = m.to_euler('XYZ', prev[b]) if b in prev else m.to_euler('XYZ')
+            loc, q, scl = game_local(arm, b).decompose()
+            e = q.to_euler('XYZ', prev[b]) if b in prev else q.to_euler('XYZ')
             prev[b] = e
-            for k, v in zip(('rx', 'ry', 'rz'), e):
+            for k, v in zip(slots, (*e, *loc, *scl)):
                 out[b][k].append(v)
+        if FULL:
+            for pb in rest:
+                d = pb.matrix_basis
+                assert d.to_quaternion().angle < 1e-3 and d.translation.length < 1e-3, \
+                    pb.name + ' is posed but FallSlowly has no track for it'
         # conversion check: a bone that was not posed must give back the game's own rotation
         for chk, tr in anim['bones'].items():
             if chk in bones or chk in LEG_TUCK or chk not in arm.pose.bones:
@@ -85,7 +103,7 @@ def bake(arm_name, cgfx_path, bones, sub=1):
             worst = max(worst, game_local(arm, chk).to_quaternion().rotation_difference(q).angle)
     print(f'{arm_name}: conversion check, worst unposed-bone error {math.degrees(worst):.3f} deg')
     for b in bones:
-        print(' ', b, 'frames 0-2 (deg)', {k: [round(math.degrees(x), 1) for x in out[b][k][:3]] for k in out[b]})
+        print(' ', b, 'frames 0-2 (deg)', {k: [round(math.degrees(x), 1) for x in out[b][k][:3]] for k in ('rx', 'ry', 'rz')})
     return frames, out
 
 
@@ -95,7 +113,8 @@ def main():
     res = {'frames': frames, 'bones': out}
     if '--tail' in BONES:  # the propeller spin lives on the tail's own skeleton
         _, res['tail'] = bake('TanookiTail', os.path.join(
-            ROOT, 'MarioRaccoonDogTailAnimation', 'MarioRaccoonDogTailAnimation.bcmdl'), TAIL_BONES, sub=4)
+            ROOT, 'MarioRaccoonDogTailAnimation', 'MarioRaccoonDogTailAnimation.bcmdl'), TAIL_BONES, sub=1 if FULL else 4)
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
     json.dump(res, open(OUT, 'w'), indent=1)
     print('wrote', OUT)
 

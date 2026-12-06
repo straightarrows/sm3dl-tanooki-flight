@@ -12,6 +12,10 @@ file keeps its layout and works with the game's own loader.
   3-4 DeathArea l_id 77: a mid-air box beside the warp cube, camera side
       (x 14625 +- 3900, y 750..4050, z 3750 +- 1500).
   3-4 DeathArea l_id 78: a thin wall at x 19650 (y -7600 up, z -1075 +- 8000).
+  Bowser castles KoopaSecondStage (World 5's in the flight log) DeathArea l_id 43
+      and KoopaFirstStage l_id 33: a flat plane ~2900 above the Bowser arena
+      (y 2957 / 2932, 200 thick, x/z +-5000 around the goal tower). Flying up
+      over the fight killed him. The lava floor (l_id 48 / 70) still catches falls.
 
 Run: python tools/build_stage_fixes.py [romfs dir] [out romfs dir]
 """
@@ -33,6 +37,8 @@ FIXES = [
     (['MountainRopeStageMap1', 'MountainRopeStageMap2'], 'DeathArea', 81),
     (['MountainRopeStageMap1', 'MountainRopeStageMap2'], 'DeathArea', 77),
     (['MountainRopeStageMap1', 'MountainRopeStageMap2'], 'DeathArea', 78),
+    (['KoopaSecondStageMap1', 'KoopaSecondStageMap2', 'KoopaSecondStageMap3'], 'DeathArea', 43),
+    (['KoopaFirstStageMap1', 'KoopaFirstStageMap2', 'KoopaFirstStageMap3'], 'DeathArea', 33),
 ]
 BURY_Y = -100000.0
 

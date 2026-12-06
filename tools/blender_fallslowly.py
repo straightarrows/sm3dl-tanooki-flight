@@ -2,6 +2,7 @@
 
 Run:  blender -b --python tools/blender_fallslowly.py -- [anim name] [out.blend]
 Anim name 'Flight' is FallSlowly with the legs tucked back (see LEG_TUCK) instead of the flutter kick.
+Anim name 'Flutter' is SMB3-style: still neutral body, arms down, only the tail flaps (see FLUTTER_*).
 Reads the extracted CGFX files under re/anim (see tools/szs_extract.py).
 """
 import math
@@ -86,6 +87,58 @@ def tuck_legs(tracks, frames):
             t[k] = (lambda f, m=mean, a=sway, p=phase(name): value(m, a, p, f, frames))
         tracks[name] = t
     return tracks
+
+
+# 'Flutter' (SMB3-style slow fall, like the raccoon flutter sprite): body held still mid-stride,
+# elbows bent ~90 deg with the fists forward at the sides, only the tail flaps up and down.
+# Directions are body game space (Y up, Mario faces +Z, +X = his left); the right arm mirrors X.
+FLUTTER_FRAMES = 12                          # one tail flap per loop (60 fps)
+FLUTTER_UPPER_ARM = (0.22, -0.95, -0.15)     # left upper arm: down at the side, elbow a bit back
+FLUTTER_FOREARM = (0.12, 0.05, 1.0)          # left forearm: forward, so the elbow is ~90 deg
+# leg degrees added to bind: thigh rz + forward, knee rz - bends the shin back, foot rz 90 flat
+FLUTTER_LEG = {'LegL1': {'rz': 35}, 'LegL2': {'rz': -55}, 'FootL': {'rz': 20},   # front leg
+               'LegR1': {'rz': -30}, 'LegR2': {'rz': -40}, 'FootR': {'rz': 45}}  # back leg, toes pointed
+FLUTTER_TAIL = {'base': 10, 'amp': 35, 'tip_amp': 22, 'tip_lag': 0.9}  # degrees (+ = up), radians
+
+
+def flutter_body(bones, world):
+    idx = {b['name']: i for i, b in enumerate(bones)}
+    tracks = {}
+    for side, sx in (('L', 1), ('R', -1)):
+        parent = world[bones[idx[f'Arm{side}1']]['parent']].to_3x3().normalized()
+        for name, d in ((f'Arm{side}1', FLUTTER_UPPER_ARM), (f'Arm{side}2', FLUTTER_FOREARM)):
+            bind = world[idx[name]].to_3x3().normalized()
+            if name.endswith('2'):  # forearm starts from the posed upper arm (straight elbow)
+                bind = parent @ (world[idx[f'Arm{side}1']].to_3x3().normalized().inverted() @ bind)
+            want = Vector((d[0] * sx, d[1], d[2])).normalized()
+            rot = bind.col[0].rotation_difference(want).to_matrix() @ bind  # minimal turn = hinge
+            tracks[name] = dict(zip(('rx', 'ry', 'rz'), (parent.inverted() @ rot).to_euler('XYZ')))
+            parent = rot
+    for name, slots in FLUTTER_LEG.items():
+        b = bones[idx[name]]
+        tracks[name] = {k: b['rot']['xyz'.index(k[1])] + math.radians(v) for k, v in slots.items()}
+    return tracks
+
+
+def flutter_tail(tbones, tworld, hip_world):
+    """Tail1 flaps about Mario's sideways axis; Tail2 follows a little later (whip)."""
+    idx = {b['name']: i for i, b in enumerate(tbones)}
+    hip = hip_world.to_3x3().normalized()  # tail space -> body space (tail rides on Hip)
+    w = 2 * math.pi / FLUTTER_FRAMES
+    t = FLUTTER_TAIL
+    per = {'Tail1': [], 'Tail2': []}
+    for f in range(FLUTTER_FRAMES + 1):
+        a1 = math.radians(t['base'] + t['amp'] * math.sin(w * f))
+        a2 = a1 + math.radians(t['tip_amp'] * math.sin(w * f - t['tip_lag']))
+        prev = tworld[idx['JointRoot']].to_3x3().normalized()
+        for name, ang in (('Tail1', a1), ('Tail2', a2)):
+            bind = hip @ tworld[idx[name]].to_3x3().normalized()
+            want = hip.inverted() @ Matrix.Rotation(ang, 3, 'X') @ bind  # +X rotation lifts a backward tail
+            per[name].append((prev.inverted() @ want).to_euler('XYZ'))
+            prev = want
+    return {name: {k: (lambda f, e=eul, j=j: e[int(round(f)) % len(e)][j])
+                   for j, k in enumerate(('rx', 'ry', 'rz'))}
+            for name, eul in per.items()}
 
 
 def build_armature(name, cg, model):
@@ -219,13 +272,19 @@ def main():
     tail, tbones, tworld = build_armature('TanookiTail', TAIL, tail_model)
     build_meshes(tail, TAIL, tail_model, tbones, tworld)
 
-    a_body = BODY_ANIM.skeletal_anim(BASE)
-    btracks = a_body['bones']
-    if ANIM == 'Flight':
-        btracks = tuck_legs(btracks, a_body['frames'])
-    animate(body, bbones, bworld, btracks, a_body['frames'], f'{ANIM}')
-    frames = a_body['frames']
-    if BASE in dict(TAIL_ANIM.section(9)):
+    if ANIM == 'Flutter':
+        frames = FLUTTER_FRAMES
+        animate(body, bbones, bworld, flutter_body(bbones, bworld), frames, ANIM)
+        hip = bworld[[b['name'] for b in bbones].index(TAIL_PARENT)]
+        animate(tail, tbones, tworld, flutter_tail(tbones, tworld, hip), frames, f'{ANIM}_Tail')
+    else:
+        a_body = BODY_ANIM.skeletal_anim(BASE)
+        btracks = a_body['bones']
+        if ANIM == 'Flight':
+            btracks = tuck_legs(btracks, a_body['frames'])
+        animate(body, bbones, bworld, btracks, a_body['frames'], f'{ANIM}')
+        frames = a_body['frames']
+    if ANIM != 'Flutter' and BASE in dict(TAIL_ANIM.section(9)):
         a_tail = TAIL_ANIM.skeletal_anim(BASE)
         animate(tail, tbones, tworld, a_tail['bones'], a_tail['frames'], f'{ANIM}_Tail')
         frames = max(frames, a_tail['frames'])

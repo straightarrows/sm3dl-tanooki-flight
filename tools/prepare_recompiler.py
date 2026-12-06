@@ -82,6 +82,11 @@ pub fn fn_name(addr: u32) -> String {
             }
             // Tanooki flight mod (src/mod_flight.cpp): P-meter from the ground move
             // controller, flight lift at the end of the shared air control.
+            // testing: SM3DL_TEST_STAR_COINS adds star coins to the save slot once
+            if insn.addr == 0x0025b754 {
+                assert_eq!(insn.raw, 0xe1d404f0); // ldrsh r0, [r4, #64] (star coins)
+                writeln!(out, "    {{ extern void sm3dl_test_star_coins(uint32_t); sm3dl_test_star_coins(ctx->r[4]); }}").unwrap();
+            }
             // testing: SM3DL_TEST_STOCK refills the reserve slot (ButtonItemStock NoItem exe)
             if insn.addr == 0x0035e734 {
                 assert_eq!(insn.raw, 0xe12fff1e); // bx lr
