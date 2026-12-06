@@ -13,21 +13,29 @@ SoundData/RedPepperSound.bcsar:
     "program 27; note 60 vel 127 for an hour; end", and its volume byte is raised
   * the FILE block is repacked (0x20 alignment, as shipped) and the file table updated
 
-Run: python tools/build_p_sound.py [wav] [romfs_out]
+Run: python tools/build_p_sound.py [wav] [romfs_out] [romfs dir]
+     python tools/build_p_sound.py --encode [wav]   (re-encode the wav into mod/sound/power-meter.adpcm.json)
+The wav is encoded once (needs numpy) into ENCODED; building the archive only reads that file, so the
+ROM patcher runs without numpy.
 """
+import base64
+import json
 import os
 import struct
 import sys
 import wave
 
-import numpy as np
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bcsar import Bcsar, DEFAULT, ROOT  # noqa: E402
 
-WAV = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 're', 'sound', 'power-meter.wav')
+ENCODE = sys.argv[1:2] == ['--encode']
+if ENCODE:
+    del sys.argv[1]
+WAV = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 'mod', 'sound', 'power-meter.wav')
 OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
     ROOT, 'dist', 'userdata', 'mods', '0004000000053f00', 'romfs')
+ENCODED = os.path.join(ROOT, 'mod', 'sound', 'power-meter.adpcm.json')
+SRC = os.path.join(sys.argv[3], 'SoundData', 'RedPepperSound.bcsar') if len(sys.argv) > 3 else DEFAULT
 
 SOUND = 'SePmDashLoopStartBak2'
 SEQ_FILE, BANK_FILE, WARC_FILE = 106, 125, 309
@@ -49,6 +57,7 @@ def align(n, a): return (n + a - 1) // a * a
 # ---- audio ---------------------------------------------------------------------------------
 
 def load_loop():
+    import numpy as np
     w = wave.open(WAV)
     assert w.getnchannels() == 1 and w.getsampwidth() == 2
     rate = w.getframerate()
@@ -71,6 +80,7 @@ def frames_of(x):
 
 def make_coeffs(x):
     """8 predictor pairs: k-means over each frame's least-squares 2nd-order predictor."""
+    import numpy as np
     pts = []
     for i in range(2, len(x) - 14, 14):
         seg = x[i:i + 14].astype(np.float64)
@@ -122,9 +132,25 @@ def encode(x, coeffs):
     return bytes(out), decoded
 
 
-def make_cwav(template, x, rate, ls, le):
+def encode_wav():
+    """Encode WAV into ENCODED: everything about the wave that does not come from the game."""
+    import numpy as np
+    x, rate, ls, le = load_loop()
     coeffs = make_coeffs(x)
     adpcm, dec = encode(x, coeffs)
+    err = np.sqrt(np.mean((np.array(dec) - x) ** 2))
+    print(f'wave: {len(x)} samples at {rate} Hz, loop {ls}..{le}, ADPCM rms error {err:.0f}')
+    enc = {'rate': rate, 'loop_start': ls, 'loop_end': le, 'coeffs': coeffs,
+           'loop_hist': [int(dec[ls - 1]), int(dec[ls - 2])],
+           'adpcm': base64.b64encode(adpcm).decode('ascii')}
+    os.makedirs(os.path.dirname(ENCODED), exist_ok=True)
+    json.dump(enc, open(ENCODED, 'w'), indent=1)
+    print('wrote', ENCODED)
+
+
+def make_cwav(template, enc):
+    rate, ls, le, coeffs = enc['rate'], enc['loop_start'], enc['loop_end'], enc['coeffs']
+    adpcm = base64.b64decode(enc['adpcm'])
     c = bytearray(template[:0xe0])
     assert c[:4] == b'CWAV' and c[0x40:0x44] == b'INFO' and c[0xc0:0xc4] == b'DATA'
     c[0x48], c[0x49] = 2, 1                    # DSP-ADPCM, loop
@@ -133,15 +159,14 @@ def make_cwav(template, x, rate, ls, le):
     p32(c, 0x54, le)
     struct.pack_into('<16h', c, 0x7c, *coeffs)
     struct.pack_into('<Hhh', c, 0x9c, adpcm[0], 0, 0)
-    struct.pack_into('<Hhh', c, 0xa2, adpcm[ls // 14 * 8], dec[ls - 1], dec[ls - 2])
+    struct.pack_into('<Hhh', c, 0xa2, adpcm[ls // 14 * 8], *enc['loop_hist'])
     data_size = align(0x20 + len(adpcm), 0x20)   # 'DATA', size, pad to 0x20, then the samples
     c += adpcm
     c += b'\0' * (0xc0 + data_size - len(c))
     p32(c, 0xc4, data_size)
     p32(c, 0x28, data_size)
     p32(c, 0x0c, len(c))
-    err = np.sqrt(np.mean((np.array(dec) - x) ** 2))
-    print(f'wave: {len(x)} samples at {rate} Hz, loop {ls}..{le}, {len(c)} bytes, ADPCM rms error {err:.0f}')
+    print(f'wave: {rate} Hz, loop {ls}..{le}, {len(c)} bytes')
     return bytes(c)
 
 
@@ -256,7 +281,7 @@ def rebuild(b, new_files):
 
 
 def main():
-    src = open(DEFAULT, 'rb').read()
+    src = open(SRC, 'rb').read()
     b = Bcsar(src)
     sid = b.resolve(SOUND)
     assert sid >> 24 == 1, SOUND + ' not found'
@@ -278,8 +303,7 @@ def main():
     cwar = b.file_data(WARC_FILE)
     first = u32(cwar, 0x24) + 8 + u32(cwar, 0x50)   # wave 0
 
-    x, rate, ls, le = load_loop()
-    cwar, wave_index = add_wave(cwar, make_cwav(cwar[first:first + 0xe0], x, rate, ls, le))
+    cwar, wave_index = add_wave(cwar, make_cwav(cwar[first:first + 0xe0], json.load(open(ENCODED))))
     cbnk, program, wave_id = add_instrument(cbnk, warc_id, wave_index)
     cseq = patch_seq(b.file_data(SEQ_FILE), program)
     print(f'warc 7 wave {wave_index}, bank 2 program {program} (wave id {wave_id})')
@@ -300,4 +324,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    encode_wav() if ENCODE else main()

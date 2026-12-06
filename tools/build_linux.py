@@ -243,6 +243,9 @@ def package(build, language, dist):
             shutil.copyfile(UPSTREAM / f"citra_system_archives-{FONT}/license.txt", licenses / "SystemArchives.txt")
             for source in game_files:
                 (staging / source.name).replace(dist / source.name)
+            # Tanooki flight mod: rebuild its RomFS files from this ROM into the mod folder
+            subprocess.run([sys.executable, str(ROOT / "tools/sm3dl_patcher.py"), str(EXTRACTED / "SM3DL-EUR.cxi"),
+                            "--target", "pc", "--out", str(dist)], check=True)
             if language is not None:
                 settings = userdata / "settings.ini"
                 lines = settings.read_text(encoding="utf-8-sig").splitlines() if settings.is_file() else []

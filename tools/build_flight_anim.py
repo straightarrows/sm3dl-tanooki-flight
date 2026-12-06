@@ -33,10 +33,10 @@ BASE, NEW = b'FallSlowly', b'Flight'
 SLOT = {'sx': 0, 'sy': 1, 'sz': 2, 'rx': 3, 'ry': 4, 'rz': 5, 'tx': 7, 'ty': 8, 'tz': 9}
 KEYS = 8  # hermite keys per swaying curve (exact sine slopes, so 8 is plenty)
 # The anims built, each from its own Blender bake (tools/bake_blend_pose.py writes
-# re/anim/flight_pose_edit.json; copy it into the variant's folder). src/mod_flight.cpp picks one
+# re/anim/flight_pose_edit.json; copy it to the variant's file in mod/anim). src/mod_flight.cpp picks one
 # per takeoff: "Flight" (traditional SMB3, 75%) or "FlightB" (aggressive lean + propeller tail, 25%).
-VARIANTS = [(b'Flight', os.path.join(ROOT, 're', 'anim', 'flight_mod_line', 'flight_pose_edit.json')),
-            (b'FlightB', os.path.join(ROOT, 're', 'anim', 'flight_mod_aggressive', 'flight_pose_edit.json'))]
+VARIANTS = [(b'Flight', os.path.join(ROOT, 'mod', 'anim', 'flight.json')),
+            (b'FlightB', os.path.join(ROOT, 'mod', 'anim', 'flightb.json'))]
 
 
 def load_edits(path):

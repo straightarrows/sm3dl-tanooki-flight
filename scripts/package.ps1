@@ -2,7 +2,8 @@ param(
     [ValidateSet('Release','Debug')] [string] $Configuration = 'Release',
     [ValidateSet('en','fr','de','it','es','nl','pt','ru')] [string] $Language,
     [string] $OutputDirectory,
-    [switch] $Portable
+    [switch] $Portable,
+    [switch] $NoMod
 )
 . "$PSScriptRoot/common.ps1"
 $dist = if ($OutputDirectory) {
@@ -30,6 +31,13 @@ try {
         Copy-Item -LiteralPath "$llvm/LICENSE.TXT" -Destination "$licenses/LLVM.txt" -Force
         $mingwNotices = "$llvm/x86_64-w64-mingw32/share/mingw32"
         Copy-Item -LiteralPath "$mingwNotices/COPYING.MinGW-w64-runtime.txt", "$mingwNotices/COPYING.winpthreads.txt" -Destination $licenses -Force
+    }
+    # Tanooki flight mod: rebuild its RomFS files from this ROM into the mod folder
+    if ($NoMod) {
+        Write-Host 'Tanooki flight mod: skipped (-NoMod)'
+    } else {
+        python tools/sm3dl_patcher.py extracted/SM3DL-EUR.cxi --target pc --out $dist
+        if ($LASTEXITCODE -ne 0) { throw 'The Tanooki flight mod files could not be built from the ROM.' }
     }
     if ($Language) {
         $languageIds = @{ en = 1; fr = 2; de = 3; it = 4; es = 5; nl = 8; pt = 9; ru = 10 }

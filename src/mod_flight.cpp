@@ -22,23 +22,17 @@
 //   SM3DL_FLIGHT_ANY_FORM=1  allow flight in every power-up (testing)
 //   SM3DL_FLIGHT_MAX_HEIGHT=N  no lift more than N units above the takeoff point
 //                              (0 = no limit; the log prints the height reached)
-#include "frontend/frontend.h"
-#include "memory.h"
-#include "platform.h"
-#include "recomp.h"
-
-#include <algorithm>
-#include <chrono>
-#include <initializer_list>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
+//
+// The same source builds the 3DS code patch (SM3DL_3DS, tools/build_3ds_payload.py):
+// no C++ library, everything platform-specific goes through src/mod_platform.h.
+#include "mod_platform.h"
 
 namespace {
 
-using clock_type = std::chrono::steady_clock;
+template <typename T> T clampv(T v, T lo, T hi) { return v < lo ? lo : hi < v ? hi : v; }
+template <typename T> T minv(T a, T b) { return b < a ? b : a; }
+template <typename T> T maxv(T a, T b) { return a < b ? b : a; }
+inline int ceil_int(double x) { int i = int(x); return double(i) < x ? i + 1 : i; }
 
 // tuning, in seconds unless noted
 constexpr double PMETER_FILL = 2.0;     // continuous dashing needed to fill the meter
@@ -56,9 +50,8 @@ constexpr float LIFT_MIN = 0.8f, LIFT_FALLBACK = 2.0f;
 // so the last measured lift is used, or this (a Tanooki run-jump gives ~28)
 constexpr float LIFT_DEFAULT = 28.0f;
 constexpr double LOST_PLAYER = 0.5;    // no player hook this long -> stop (level change)
-// spare guest memory between the end of .bss (0x472058) and the page end,
-// used for the clamped player position handed to area tests
-constexpr uint32_t AREA_SCRATCH = 0x472f00;
+// the clamped player position handed to area tests (mod data block)
+#define AREA_SCRATCH MOD_AREA_SCRATCH
 constexpr float BIG_RADIUS = 2000.0f;        // actors this big are never culled in flight
 constexpr float NO_CULL_RADIUS = 1.0e7f;     // passes every frustum and distance test
 constexpr int KEEP_MAX = 256;                // SwitchKeepOnArea boxes remembered per flight
@@ -69,22 +62,25 @@ constexpr float CLIP_SIDE = 1.1f;            // in-flight clip override: horizon
 // Build 14 used 2.2 / 2.0 / 4.0 / unlimited: once the climb stopped resetting
 // mid-flight that drew far too much for the whole flight and slowed it down.
 
-constexpr uint32_t JUMP_BUTTONS = frontend::BTN_A | frontend::BTN_B;
-
 struct Vec3 {
     float x, y, z;
 };
 
 bool env_flag(const char *name, bool fallback) {
-    const char *v = std::getenv(name);
+    const char *v = mod_getenv(name);
     if (!v || !*v) return fallback;
     return !(v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F');
 }
 
 float env_float(const char *name, float fallback) {
-    const char *v = std::getenv(name);
+#ifdef SM3DL_3DS
+    (void)name;
+    return fallback;
+#else
+    const char *v = mod_getenv(name);
     if (!v || !*v) return fallback;
     return std::strtof(v, nullptr);
+#endif
 }
 
 struct Config {
@@ -112,44 +108,45 @@ const Config &config() {
 
 #define FLOG(...)                                                                                  \
     do {                                                                                           \
-        if (config().log) {                                                                        \
-            std::fprintf(stderr, "[flight] " __VA_ARGS__);                                         \
-            std::fputc('\n', stderr);                                                              \
-        }                                                                                          \
+        if (MOD_LOG_ON && config().log) MOD_LOG(__VA_ARGS__);                                      \
     } while (0)
 
 // debug log only: once a second, game frames run (ground hook calls; the
 // game logic runs at 30 Hz) and the time spent inside this file's hooks
+#if MOD_LOG_ON
 struct Perf {
-    clock_type::time_point start{};
+    double start = 0.0;
     uint32_t frames = 0;
     double hook_s = 0.0;
     uint64_t hook_calls = 0;
 } perf;
 
 struct HookTimer {
-    clock_type::time_point t0;
+    double t0 = 0.0;
     bool on;
     HookTimer() : on(config().log) {
-        if (on) t0 = clock_type::now();
+        if (on) t0 = now_s();
     }
     ~HookTimer() {
         if (on) {
-            perf.hook_s += std::chrono::duration<double>(clock_type::now() - t0).count();
+            perf.hook_s += now_s() - t0;
             ++perf.hook_calls;
         }
     }
 };
 #define HOOK_TIMER HookTimer hook_timer_
+#else
+#define HOOK_TIMER ((void)0)
+#endif
 
 struct State {
-    clock_type::time_point last_ground{}, last_air{}, flight_end{}, lift_end{}, takeoff_start{};
+    double last_ground = 0.0, last_air = 0.0, flight_end = 0.0, lift_end = 0.0, takeoff_start = 0.0;
     bool seen_ground = false, seen_air = false;
     double pmeter = 0.0; // 0..1
     bool flying = false;
     bool measuring = false;
     float lift_speed = LIFT_FALLBACK;
-    uint32_t prev_buttons = 0;
+    bool prev_held = false; // A or B
     int last_mode = -1;
     // shared with the culling hooks
     uint32_t actor = 0;
@@ -163,8 +160,8 @@ struct State {
     // look like a new jump, or a mid-air "takeoff" resets the climb and the culling
     uint32_t ground_calls = 0, air_mark = 0;
     bool was_air = false;                 // the last ground hook call was airborne
-    clock_type::time_point landed_at{};
-    clock_type::time_point jump_window_end{}; // takeoff allowed until (see JUMP_WINDOW)
+    double landed_at = 0.0;
+    double jump_window_end = 0.0; // takeoff allowed until (see JUMP_WINDOW)
     float last_lift = LIFT_DEFAULT;           // last measured lift, for mid-air takeoffs
     // SwitchKeepOnArea boxes that held the player this flight (kept on until landing)
     uint32_t keep[KEEP_MAX] = {};
@@ -179,33 +176,31 @@ struct State {
     uint32_t clip_far_count = 0;        // debug: actors hidden by the in-flight draw distance
 } g;
 
-double seconds(clock_type::duration d) { return std::chrono::duration<double>(d).count(); }
-
 // True while Mario is airborne: the air control ran very recently, or during the
 // last ground-hook frame (a frame counter, so a slow frame is not a landing).
-bool air_recent(clock_type::time_point last, uint32_t mark, clock_type::time_point now) {
-    double age = seconds(now - last);
+bool air_recent(double last, uint32_t mark, double now) {
+    double age = now - last;
     if (age < AIR_RECENT) return true;
     return age < AIR_HOLD && g.ground_calls - mark <= 1;
 }
 
 bool readable(uint32_t addr, uint32_t size) {
-    return addr >= 0x1000 && mem::is_committed(addr) && mem::is_committed(addr + size - 1);
+    return addr >= 0x1000 && mapped(addr) && mapped(addr + size - 1);
 }
 
 Vec3 read_vec(uint32_t a) {
     Vec3 v;
-    std::memcpy(&v, recomp_mem + a, sizeof v);
+    mod_memcpy(&v, gptr(a), sizeof v);
     return v;
 }
 
-void write_vec(uint32_t a, const Vec3 &v) { std::memcpy(recomp_mem + a, &v, sizeof v); }
+void write_vec(uint32_t a, const Vec3 &v) { mod_memcpy(gptr(a), &v, sizeof v); }
 
 float dot(const Vec3 &a, const Vec3 &b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
 float rd_f32(uint32_t a) {
     float v;
-    std::memcpy(&v, recomp_mem + a, sizeof v);
+    mod_memcpy(&v, gptr(a), sizeof v);
     return v;
 }
 
@@ -235,17 +230,21 @@ bool game_player_pos(Vec3 &out) {
     if (!player) return false;
     uint32_t pose = rd32(player + 20);
     if (!readable(pose + 4, 12)) return false;
-    std::memcpy(&out, recomp_mem + pose + 4, sizeof out);
+    mod_memcpy(&out, gptr(pose + 4), sizeof out);
     return true;
 }
 
 // follows a chain of pointer loads; 0 if any link is unreadable
-uint32_t chain(uint32_t a, std::initializer_list<uint32_t> offs) {
-    for (uint32_t o : offs) {
-        if (!a || !readable(a + o, 4)) return 0;
-        a = rd32(a + o);
+uint32_t chain_n(uint32_t a, const uint32_t *offs, int n) {
+    for (int i = 0; i < n; i++) {
+        if (!a || !readable(a + offs[i], 4)) return 0;
+        a = rd32(a + offs[i]);
     }
     return a;
+}
+template <typename... T> uint32_t chain(uint32_t a, T... offs) {
+    const uint32_t o[] = {uint32_t(offs)...};
+    return chain_n(a, o, int(sizeof...(T)));
 }
 
 // "is Tanooki" 0x2cf184 reads [[[[x+40]+116]+64]]; try it from the player
@@ -253,9 +252,9 @@ uint32_t chain(uint32_t a, std::initializer_list<uint32_t> offs) {
 int power_up_any(uint32_t holder) {
     uint32_t player = game_player();
     if (player) {
-        uint32_t p = chain(player, {40, 116, 64});
+        uint32_t p = chain(player, 40, 116, 64);
         if (p && readable(p, 4) && rd32(p) <= 16) return int(rd32(p));
-        p = chain(player, {116, 64});
+        p = chain(player, 116, 64);
         if (p && readable(p, 4) && rd32(p) <= 16) return int(rd32(p));
     }
     return power_up(holder);
@@ -272,7 +271,7 @@ int power_up_any(uint32_t holder) {
 // AudioKeeper at actor + 0x38); the game does not check the keeper for null, so we do.
 // On 3DS: the same two calls from the existing ground and air hooks.
 namespace {
-constexpr uint32_t P_SOUND_NAME = 0x472f90;  // "SePmDashLoopStartBak2\0", 22 bytes, spare page
+#define P_SOUND_NAME MOD_P_SOUND_NAME // "SePmDashLoopStartBak2\0", 22 bytes
 constexpr uint32_t START_SE = 0x27109c;
 constexpr uint32_t STOP_SE = 0x273b1c;
 constexpr uint32_t P_SOUND_FADE = 6;         // frames
@@ -280,17 +279,20 @@ constexpr uint32_t SAFESTRING_VTBL_SE = 0x3d9c3c;
 const char P_SOUND[] = "SePmDashLoopStartBak2";
 
 bool p_sound_on = false;
+
+// a sead::SafeString {vtable, chars} in the mod data block (slot 0 sound, 1 pane, 2 anim)
+uint32_t safestring(int slot, uint32_t chars) {
+    uint32_t at = MOD_SAFESTRING + 8 * slot;
+    wr32(at, SAFESTRING_VTBL_SE);
+    wr32(at + 4, chars);
+    return at;
+}
 uint32_t p_sound_iface = 0;
 
 bool p_sound_ok() {
     static const bool ok = [] {
         if (!env_flag("SM3DL_P_SOUND", true)) return false;
-        std::error_code ec;
-        auto f = platform::data_dir() / "mods" / "0004000000053f00" / "romfs" / "SoundData" /
-                 "RedPepperSound.bcsar";
-        bool have = std::filesystem::exists(f, ec);
-        if (!have) FLOG("no P sound (%s missing)", f.string().c_str());
-        return have;
+        return mod_file_ok("SoundData/RedPepperSound.bcsar");
     }();
     return ok;
 }
@@ -323,19 +325,9 @@ uint32_t audio_iface(uint32_t player) {
 
 void call_se(Ctx *ctx, uint32_t fn, uint32_t iface, uint32_t ret, uint32_t fade) {
     if (!readable(P_SOUND_NAME, sizeof P_SOUND)) return;
-    if (std::memcmp(recomp_mem + P_SOUND_NAME, P_SOUND, sizeof P_SOUND) != 0)
-        std::memcpy(recomp_mem + P_SOUND_NAME, P_SOUND, sizeof P_SOUND);
-    Ctx saved = *ctx;
-    uint32_t sp = (ctx->r[13] - 16) & ~7u;
-    wr32(sp, SAFESTRING_VTBL_SE);
-    wr32(sp + 4, P_SOUND_NAME);
-    ctx->r[0] = iface;
-    ctx->r[1] = sp;
-    ctx->r[2] = fade;
-    ctx->r[13] = sp;
-    ctx->r[14] = ret;
-    recomp_call_indirect(ctx, fn);
-    *ctx = saved;
+    if (mod_memcmp(gptr(P_SOUND_NAME), P_SOUND, sizeof P_SOUND) != 0)
+        mod_memcpy(gptr(P_SOUND_NAME), P_SOUND, sizeof P_SOUND);
+    gcall(ctx, fn, ret, iface, safestring(0, P_SOUND_NAME), fade);
 }
 } // namespace
 
@@ -359,7 +351,7 @@ void p_sound_update(Ctx *ctx, uint32_t ret) {
         FLOG("P sound: no audio interface for player %08x", player);
     }
     bool want = config().enabled && iface &&
-                (g.pmeter >= 1.0 || (g.flying && clock_type::now() < g.flight_end));
+                (g.pmeter >= 1.0 || (g.flying && now_s() < g.flight_end));
     if (want == p_sound_on) return;
     if (want) {
         call_se(ctx, START_SE, iface, ret, 0);
@@ -387,8 +379,8 @@ void p_sound_update(Ctx *ctx, uint32_t ret) {
 // On 3DS: one extra branch at 0x132688 and the per-frame calls from the
 // existing ground and air hooks; the strings live in the spare page after .bss.
 namespace {
-constexpr uint32_t HUD_ARCHIVE_NAME = 0x472e00; // "CounterPowerMeterRun\0"
-constexpr uint32_t HUD_TEXT = 0x472e40;         // UTF-16 meter text
+#define HUD_ARCHIVE_NAME MOD_HUD_ARCHIVE_NAME // "CounterPowerMeterRun\0"
+#define HUD_TEXT MOD_HUD_TEXT                 // UTF-16 meter text
 constexpr uint32_t HUD_SJIS_NAME = 0x194ab8;    // CounterTimeLimitMini's display name
 constexpr uint32_t ALLOC_CURRENT_HEAP = 0x2932b0;
 constexpr uint32_t MAKE_LAYOUT = 0x27569c;
@@ -409,63 +401,26 @@ int hud_next = 0;
 bool hud_shown = false;
 uint32_t hud_counter = 0; // counter the state below belongs to
 char16_t hud_text[HUD_ARROWS + 2] = {};
-clock_type::time_point hud_last_lit{};
+double hud_last_lit = 0.0;
 
 bool p_meter_hud_ok() {
     static const bool ok = [] {
         if (!env_flag("SM3DL_P_METER", true)) return false;
-        std::error_code ec;
-        auto romfs = platform::data_dir() / "mods" / "0004000000053f00" / "romfs";
-        for (auto f : {romfs / "LayoutData" / "CounterPowerMeterRun.szs",
-                       romfs / "LocalizedData" / "EuEnglish" / "LayoutData" / "Font.szs"}) {
-            if (!std::filesystem::exists(f, ec)) {
-                FLOG("no P-meter HUD (%s missing)", f.string().c_str());
-                return false;
-            }
-        }
-        return true;
+        return mod_file_ok("LayoutData/CounterPowerMeterRun.szs") &&
+               mod_file_ok("LocalizedData/EuEnglish/LayoutData/Font.szs");
     }();
     return ok;
-}
-
-// fn(r0..r3, [sp] = stack0) as a guest call that leaves every register as it was
-uint32_t guest_call(Ctx *ctx, uint32_t fn, uint32_t ret, uint32_t r0, uint32_t r1 = 0, uint32_t r2 = 0,
-                    uint32_t r3 = 0, uint32_t stack0 = 0) {
-    Ctx saved = *ctx;
-    uint32_t sp = (ctx->r[13] - 32) & ~7u;
-    wr32(sp, stack0);
-    ctx->r[0] = r0;
-    ctx->r[1] = r1;
-    ctx->r[2] = r2;
-    ctx->r[3] = r3;
-    ctx->r[13] = sp;
-    ctx->r[14] = ret;
-    recomp_call_indirect(ctx, fn);
-    uint32_t result = ctx->r[0];
-    *ctx = saved;
-    return result;
 }
 
 void counter_method(Ctx *ctx, uint32_t counter, int slot, uint32_t ret) {
     uint32_t vt = rd32(counter);
     if (vt != COUNTER_VTBL[0]) return;
-    guest_call(ctx, rd32(vt + 4 * slot), ret, counter);
+    gcall(ctx, rd32(vt + 4 * slot), ret, counter);
 }
 
 void set_text(Ctx *ctx, uint32_t counter, uint32_t ret) {
-    std::memcpy(recomp_mem + HUD_TEXT, hud_text, sizeof hud_text);
-    Ctx saved = *ctx;
-    uint32_t sp = (ctx->r[13] - 32) & ~7u;
-    wr32(sp + 16, SAFESTRING_VTBL_SE); // SafeString{"TxtTime"} in our frame, above the callee's
-    wr32(sp + 20, PANE_NAME);
-    ctx->r[0] = counter;
-    ctx->r[1] = sp + 16;
-    ctx->r[2] = HUD_TEXT;
-    ctx->r[3] = 0;
-    ctx->r[13] = sp;
-    ctx->r[14] = ret;
-    recomp_call_indirect(ctx, SET_PANE_STRING);
-    *ctx = saved;
+    mod_memcpy(gptr(HUD_TEXT), hud_text, sizeof hud_text);
+    gcall(ctx, SET_PANE_STRING, ret, counter, safestring(1, PANE_NAME), HUD_TEXT, 0);
 }
 
 uint32_t hud_for(uint32_t player) {
@@ -488,14 +443,14 @@ extern "C" void sm3dl_hud_player_init(Ctx *ctx, uint32_t ret) {
     if (!readable(info + 4, 4)) return;
     uint32_t lytinfo = rd32(info + 4);
     if (!lytinfo || !readable(lytinfo, 4) || !readable(HUD_ARCHIVE_NAME, 0x60)) return;
-    std::memcpy(recomp_mem + HUD_ARCHIVE_NAME, HUD_LAYOUT, sizeof HUD_LAYOUT);
+    mod_memcpy(gptr(HUD_ARCHIVE_NAME), HUD_LAYOUT, sizeof HUD_LAYOUT);
 
-    uint32_t mem = guest_call(ctx, ALLOC_CURRENT_HEAP, ret, COUNTER_SIZE);
+    uint32_t mem = gcall(ctx, ALLOC_CURRENT_HEAP, ret, COUNTER_SIZE);
     if (!mem || !readable(mem, COUNTER_SIZE)) {
         FLOG("P-meter HUD: no memory");
         return;
     }
-    uint32_t counter = guest_call(ctx, MAKE_LAYOUT, ret, mem, HUD_SJIS_NAME, HUD_ARCHIVE_NAME, lytinfo, 0);
+    uint32_t counter = gcall(ctx, MAKE_LAYOUT, ret, mem, HUD_SJIS_NAME, HUD_ARCHIVE_NAME, lytinfo, 0);
     if (!counter || !readable(counter, COUNTER_SIZE)) return;
     for (int i = 0; i < 3; i++) wr32(counter + 4 * i, COUNTER_VTBL[i]);
     counter_method(ctx, counter, 2, ret); // kill: hidden until the meter moves
@@ -511,45 +466,44 @@ void p_meter_hud_update(Ctx *ctx, uint32_t ret) {
     if (counter != hud_counter) { // new scene: the counter starts hidden
         hud_counter = counter;
         hud_shown = false;
-        std::memset(hud_text, 0, sizeof hud_text);
+        mod_memset(hud_text, 0, sizeof hud_text);
     }
     if (!counter || !readable(counter, COUNTER_SIZE) || rd32(counter) != COUNTER_VTBL[0]) return;
 
-    auto now = clock_type::now();
+    auto now = now_s();
     bool window = g.flying && now < g.flight_end;
     int lit;
     bool p_on;
     if (window) { // the arrows run down with the flight time left
-        double left = seconds(g.flight_end - now) / FLIGHT_TIME;
-        lit = std::clamp(int(std::ceil(left * HUD_ARROWS)), 0, HUD_ARROWS);
+        double left = (g.flight_end - now) / FLIGHT_TIME;
+        lit = clampv(ceil_int(left * HUD_ARROWS), 0, HUD_ARROWS);
         p_on = true;
     } else if (g.flying) {
         lit = 0;
         p_on = false;
     } else {
-        lit = std::clamp(int(g.pmeter * HUD_ARROWS), 0, HUD_ARROWS);
+        lit = clampv(int(g.pmeter * HUD_ARROWS), 0, HUD_ARROWS);
         p_on = g.pmeter >= 1.0;
     }
     if (p_on) {
-        double t = seconds(now.time_since_epoch());
-        p_on = int(t / HUD_FLASH) % 2 == 0;
+        p_on = int(now / HUD_FLASH) % 2 == 0;
     }
     bool active = config().enabled && (lit > 0 || window || g.pmeter > 0.0);
     if (active) hud_last_lit = now;
-    bool want = active || (hud_shown && seconds(now - hud_last_lit) < HUD_HIDE_DELAY);
+    bool want = active || (hud_shown && (now - hud_last_lit) < HUD_HIDE_DELAY);
 
     if (want != hud_shown) {
         counter_method(ctx, counter, want ? 1 : 2, ret);
         hud_shown = want;
-        std::memset(hud_text, 0, sizeof hud_text); // the text is set again after appearing
+        mod_memset(hud_text, 0, sizeof hud_text); // the text is set again after appearing
         FLOG("P-meter HUD: %s", want ? "appear" : "hide");
     }
     if (!want) return;
     char16_t text[HUD_ARROWS + 2] = {};
     for (int i = 0; i < HUD_ARROWS; i++) text[i] = i < lit ? u'' : u'';
     text[HUD_ARROWS] = p_on ? u'p' : u'';
-    if (std::memcmp(text, hud_text, sizeof text) == 0) return;
-    std::memcpy(hud_text, text, sizeof text);
+    if (mod_memcmp(text, hud_text, sizeof text) == 0) return;
+    mod_memcpy(hud_text, text, sizeof text);
     set_text(ctx, counter, ret);
 }
 
@@ -559,10 +513,10 @@ void p_meter_hud_update(Ctx *ctx, uint32_t ret) {
 uint32_t star_state() {
     uint32_t player = game_player();
     if (!player) return 0;
-    uint32_t holder = chain(player, {40, 116});
+    uint32_t holder = chain(player, 40, 116);
     if (!(holder && readable(holder + 64, 4) && readable(rd32(holder + 64), 4) && rd32(rd32(holder + 64)) <= 16))
-        holder = chain(player, {116});
-    return holder ? chain(holder, {84}) : 0;
+        holder = chain(player, 116);
+    return holder ? chain(holder, 84) : 0;
 }
 
 bool star_active() {
@@ -573,18 +527,20 @@ bool star_active() {
 // once per frame from the ground move controller
 extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
     HOOK_TIMER;
+    frame_start();
+#if MOD_LOG_ON
     if (config().log) {
-        auto t = clock_type::now();
-        if (perf.start == clock_type::time_point{}) perf.start = t;
+        auto t = now_s();
+        if (perf.start == 0.0) perf.start = t;
         ++perf.frames;
-        static clock_type::time_point last_frame{};
-        if (last_frame != clock_type::time_point{}) {
-            double gap = seconds(t - last_frame);
+        static double last_frame = 0.0;
+        if (last_frame != 0.0) {
+            double gap = (t - last_frame);
             if (gap >= 0.1 && gap < 5.0) // a hitch (longer = pause / loading screen)
                 FLOG("stall: %.0f ms between game frames, %s", gap * 1000.0, g.aloft ? "aloft" : "not aloft");
         }
         last_frame = t;
-        double span = seconds(t - perf.start);
+        double span = (t - perf.start);
         if (span >= 1.0) {
             FLOG("perf: %.1f game frames/s (30 = full speed), hooks %.2f ms/s in %llu calls, %s, %.0f above takeoff",
                  perf.frames / span, perf.hook_s * 1000.0 / span, (unsigned long long)perf.hook_calls,
@@ -593,10 +549,11 @@ extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
             perf.start = t;
         }
     }
+#endif
     uint32_t controller = ctx->r[4];
     if (!config().enabled || !readable(controller + 20, 4)) return;
-    auto now = clock_type::now();
-    double dt = g.seen_ground ? seconds(now - g.last_ground) : 0.0;
+    auto now = now_s();
+    double dt = g.seen_ground ? (now - g.last_ground) : 0.0;
     if (dt > 0.1) dt = 0.1; // pause, loading, menus
     g.last_ground = now;
     ++g.ground_calls;
@@ -621,7 +578,7 @@ extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
         // as in SMB3, landing keeps what is left of the meter: the flight time
         // not used up. Running tops it up again for the next takeoff.
         g.flying = false;
-        g.pmeter = now < g.flight_end ? std::clamp(seconds(g.flight_end - now) / FLIGHT_TIME, 0.0, 1.0) : 0.0;
+        g.pmeter = now < g.flight_end ? clampv((g.flight_end - now) / FLIGHT_TIME, 0.0, 1.0) : 0.0;
         FLOG("landed, flight over, P-meter %.2f left", g.pmeter);
     }
 
@@ -640,7 +597,7 @@ extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
         g.pmeter = 0.0;
     else if (dashing)
         g.pmeter += dt / PMETER_FILL;
-    else if (seconds(now - g.landed_at) >= LAND_GRACE)
+    else if ((now - g.landed_at) >= LAND_GRACE)
         g.pmeter -= dt / PMETER_DRAIN;
     if (g.pmeter > 1.0) g.pmeter = 1.0;
     if (g.pmeter < 0.0) g.pmeter = 0.0;
@@ -659,7 +616,7 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
     uint32_t actor = rd32(holder);
     if (!readable(actor + 24, 24) || !readable(actor + 108, 12)) return;
 
-    auto now = clock_type::now();
+    auto now = now_s();
     bool was_airborne = g.seen_air && air_recent(g.last_air, g.air_mark, now);
     g.last_air = now;
     g.air_mark = g.ground_calls;
@@ -667,9 +624,9 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
     if (!g.seen_air) FLOG("air hook running");
     g.seen_air = true;
 
-    uint32_t buttons = frontend::input().buttons;
-    bool tapped = (buttons & JUMP_BUTTONS) && !(g.prev_buttons & JUMP_BUTTONS);
-    g.prev_buttons = buttons;
+    bool held = jump_held();
+    bool tapped = held && !g.prev_held;
+    g.prev_held = held;
 
     int mode = power_up_any(holder);
     if (mode != g.last_mode) {
@@ -681,7 +638,7 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
     // up = opposite of gravity; the axis at +108 is normalised, pick the sign that
     // points away from the ground in a normal level (world -Y gravity)
     Vec3 axis = read_vec(actor + 108);
-    float len = std::sqrt(dot(axis, axis));
+    float len = sqrtv(dot(axis, axis));
     if (len < 0.5f) return;
     Vec3 up{axis.x / len, axis.y / len, axis.z / len};
     if (up.y < 0.0f) up = {-up.x, -up.y, -up.z};
@@ -698,13 +655,13 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
     // ground and he is moving up within JUMP_WINDOW. Running off a ledge (no
     // button, falling) keeps the meter and plays the normal fall; see air_tap.
     if (!was_airborne) {
-        g.jump_window_end = (buttons & JUMP_BUTTONS)
-            ? now + std::chrono::duration_cast<clock_type::duration>(std::chrono::duration<double>(JUMP_WINDOW))
+        g.jump_window_end = held
+            ? now + JUMP_WINDOW
             : now;
         FLOG("jump: P-meter %.2f, power-up %d, can fly %d, button %d, vup %.2f",
-             g.pmeter, mode, int(can_fly), int((buttons & JUMP_BUTTONS) != 0), vup);
+             g.pmeter, mode, int(can_fly), int(held), vup);
     }
-    bool jumped = now < g.jump_window_end && (buttons & JUMP_BUTTONS) && vup > 0.0f;
+    bool jumped = now < g.jump_window_end && held && vup > 0.0f;
     // Running off a ledge with a full meter is a normal fall; the first jump tap
     // in the air then takes off, with the remembered lift (nothing to measure).
     bool air_tap = tapped && !jumped && was_airborne && now >= g.jump_window_end;
@@ -713,8 +670,7 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
         // takeoff
         if (g.pmeter >= 1.0 && can_fly) {
             g.flying = true;
-            g.flight_end = now + std::chrono::duration_cast<clock_type::duration>(
-                                     std::chrono::duration<double>(FLIGHT_TIME));
+            g.flight_end = now + FLIGHT_TIME;
             g.takeoff_start = now;
             if (jumped) {
                 g.measuring = true;
@@ -735,7 +691,7 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
             g.far_logged = false;
             g.clip_forced = 0;
             // 1 flight in 4 gets the aggressive anim (a few integer ops: fine on 3DS)
-            if (!g.rng) g.rng = uint32_t(now.time_since_epoch().count()) | 1u;
+            if (!g.rng) g.rng = time_seed() | 1u;
             g.rng ^= g.rng << 13; g.rng ^= g.rng >> 17; g.rng ^= g.rng << 5;
             g.aggressive = (g.rng >> 8) % 4 == 0;
             FLOG("takeoff%s (power-up %d, axis %.2f %.2f %.2f, %s anim)", jumped ? "" : " mid-air",
@@ -748,16 +704,16 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
                 FLOG("probe: player %08x actor %08x holder %08x pos %.1f %.1f %.1f",
                      pl, actor, holder, ppos.x, ppos.y, ppos.z);
                 FLOG("probe: [P+40,116,64] -> %08x val %u | [P+116,64] -> %08x val %u | [H+64] -> %08x val %u",
-                     chain(pl, {40, 116, 64}), v(chain(pl, {40, 116, 64})),
-                     chain(pl, {116, 64}), v(chain(pl, {116, 64})),
-                     chain(holder, {64}), v(chain(holder, {64})));
+                     chain(pl, 40, 116, 64), v(chain(pl, 40, 116, 64)),
+                     chain(pl, 116, 64), v(chain(pl, 116, 64)),
+                     chain(holder, 64), v(chain(holder, 64)));
             }
         }
     }
 
     if (g.aloft && height - g.takeoff_height > g.max_height_seen)
         g.max_height_seen = height - g.takeoff_height;
-    g.climb = g.aloft ? std::max(0.0f, height - g.takeoff_height) : 0.0f;
+    g.climb = g.aloft ? maxv(0.0f, height - g.takeoff_height) : 0.0f;
     if (config().log && g.aloft && g.air_frames % 30 == 0) {
         Vec3 eye{};
         uint32_t view = readable(g.clip_view, 4) ? rd32(g.clip_view) : 0;
@@ -778,7 +734,7 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
 
     if (g.measuring) {
         if (vup > g.lift_speed) g.lift_speed = vup;
-        if (seconds(now - g.takeoff_start) >= TAKEOFF_WINDOW) {
+        if ((now - g.takeoff_start) >= TAKEOFF_WINDOW) {
             g.measuring = false;
             float s = g.lift_speed * LIFT_FACTOR;
             g.lift_speed = s >= LIFT_MIN ? s : LIFT_FALLBACK;
@@ -788,8 +744,7 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
     }
 
     if (tapped) FLOG("tap: lift");
-    if (tapped) g.lift_end = now + std::chrono::duration_cast<clock_type::duration>(
-                                       std::chrono::duration<double>(LIFT_TIME));
+    if (tapped) g.lift_end = now + LIFT_TIME;
 
     bool too_high = config().max_height > 0.0f &&
                     height - g.takeoff_height >= config().max_height;
@@ -822,8 +777,8 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
 // (no player hook for LOST_PLAYER) ends it even without a landing
 static bool aloft_now() {
     if (!g.aloft) return false;
-    auto now = clock_type::now();
-    if (seconds(now - g.last_air) > LOST_PLAYER && seconds(now - g.last_ground) > LOST_PLAYER) {
+    auto now = now_s();
+    if ((now - g.last_air) > LOST_PLAYER && (now - g.last_ground) > LOST_PLAYER) {
         g.aloft = false;
         g.climb = 0.0f;
         return false;
@@ -840,7 +795,7 @@ static bool is_player_pos(uint32_t pos) {
     if (pos == own) return true;
     if (!readable(pos, 12) || !readable(own, 12)) return false;
     Vec3 a = read_vec(pos), b = read_vec(own);
-    return std::fabs(a.x - b.x) < 1.0f && std::fabs(a.y - b.y) < 1.0f && std::fabs(a.z - b.z) < 1.0f;
+    return fabsv(a.x - b.x) < 1.0f && fabsv(a.y - b.y) < 1.0f && fabsv(a.z - b.z) < 1.0f;
 }
 
 // ViewCtrl update 0x1c2ae0, at `cmp r0, #1` (entry count) before it clears every
@@ -863,7 +818,7 @@ static uint32_t flight_area_pos(uint32_t pos) {
     const uint32_t k = g.air_frames % (steps + 1);
     if (k == 0) return pos;
     Vec3 p = read_vec(pos);
-    const float c = std::min(static_cast<float>(k) * AREA_STEP, g.climb + AREA_BELOW);
+    const float c = minv(static_cast<float>(k) * AREA_STEP, g.climb + AREA_BELOW);
     write_vec(AREA_SCRATCH, {p.x - g.up.x * c, p.y - g.up.y * c, p.z - g.up.z * c});
     return AREA_SCRATCH;
 }
@@ -927,7 +882,7 @@ extern "C" uint32_t sm3dl_flight_clip_far(uint32_t far_test, uint32_t view_holde
         uint32_t view = rd32(view_holder);
         if (readable(view + 88, 4)) {
             float f;
-            std::memcpy(&f, recomp_mem + view + 88, 4);
+            mod_memcpy(&f, gptr(view + 88), 4);
             FLOG("flight: actor draw distance %.0f turned off", f);
             g.far_logged = true;
         }
@@ -952,9 +907,9 @@ extern "C" float sm3dl_flight_clip_radius(float radius) {
 // the climb, capped at Config::far_max times it.
 static float far_aloft(uint32_t view) {
     float f = 2000.0f;
-    if (readable(view + 88, 4)) std::memcpy(&f, recomp_mem + view + 88, 4);
+    if (readable(view + 88, 4)) mod_memcpy(&f, gptr(view + 88), 4);
     const Config &c = config();
-    return std::min(f + c.far_per_climb * std::max(g.climb, 0.0f), f * std::max(c.far_max, 1.0f));
+    return minv(f + c.far_per_climb * maxv(g.climb, 0.0f), f * maxv(c.far_max, 1.0f));
 }
 
 // Clip judge 0x1d4034 after the frustum test, at `cmp r0, #0` (r0 != 0 =
@@ -972,8 +927,8 @@ extern "C" uint32_t sm3dl_flight_clip(uint32_t info, uint32_t clipped) {
     if (!g.aloft || !readable(info, 24)) return clipped;
     uint32_t actor = rd32(info);
     float radius = 0.0f, nearc = 0.0f, depth = 0.0f;
-    std::memcpy(&radius, recomp_mem + info + 8, 4);
-    std::memcpy(&nearc, recomp_mem + info + 12, 4);
+    mod_memcpy(&radius, gptr(info + 8), 4);
+    mod_memcpy(&nearc, gptr(info + 12), 4);
     uint32_t posp = rd32(info + 4);
     uint32_t view = readable(g.clip_view, 4) ? rd32(g.clip_view) : 0;
     Vec3 pos{};
@@ -985,11 +940,11 @@ extern "C" uint32_t sm3dl_flight_clip(uint32_t info, uint32_t clipped) {
         Vec3 rel{pos.x - eye.x, pos.y - eye.y, pos.z - eye.z};
         depth = dot(read_vec(view + 24), rel);
         float s[4];
-        std::memcpy(s, recomp_mem + view + 48, sizeof s);
+        mod_memcpy(s, gptr(view + 48), sizeof s);
         // horizontally the plain radius, vertically a margin growing with the climb
-        const float ax = std::fabs(dot(read_vec(view + 0), rel)) - s[1] * radius;
-        const float ay = std::fabs(dot(read_vec(view + 12), rel)) - s[3] * (radius + std::clamp(g.climb, 0.0f, config().climb_margin));
-        const float d = std::max(depth, 1.0f);
+        const float ax = fabsv(dot(read_vec(view + 0), rel)) - s[1] * radius;
+        const float ay = fabsv(dot(read_vec(view + 12), rel)) - s[3] * (radius + clampv(g.climb, 0.0f, config().climb_margin));
+        const float d = maxv(depth, 1.0f);
         kx = s[0] > 0.0f ? ax / (s[0] * d) : 0.0f;
         ky = s[2] > 0.0f ? ay / (s[2] * d) : 0.0f;
         have_depth = true;
@@ -1028,29 +983,23 @@ extern "C" uint32_t sm3dl_flight_clip(uint32_t info, uint32_t clipped) {
 // On 3DS: one pointer swap in the FallSlowly start function plus one call to the
 // player's anim-by-name method from the end of the shared air control.
 namespace {
-constexpr uint32_t FLIGHT_NAME = 0x472f80;     // "Flight\0" in the spare page after .bss
+#define FLIGHT_NAME MOD_FLIGHT_NAME            // "Flight\0" / "FlightB\0" (mod data block)
 constexpr uint32_t FALLSLOWLY_NAME = 0x1b8edc; // the game's own "FallSlowly" string
 constexpr uint32_t FALL_NAME = 0x2592d4;       // the game's own "Fall" string
 // FallSlowly action vtable pointer as stored in the object (ctor 0x1b9054 loads
 // it from 0x1b907c). 0x3d1100 is 3 entries in (the update/start slots), not the vptr.
 constexpr uint32_t FALLSLOWLY_VTBL = 0x3d10f4;
-constexpr uint32_t SAFESTRING_VTBL = 0x3d9c3c; // sead::SafeString vtable, as in 0x1b8e70
 
 bool flight_anim_ok() {
     static const bool ok = [] {
         if (!env_flag("SM3DL_FLIGHT_ANIM", true)) return false;
-        std::error_code ec;
-        auto f = platform::data_dir() / "mods" / "0004000000053f00" / "romfs" / "ObjectData" /
-                 "MarioAnimation.szs";
-        bool have = std::filesystem::exists(f, ec);
-        if (!have) FLOG("no Flight anim (%s missing): FallSlowly stays", f.string().c_str());
-        return have;
+        return mod_file_ok("ObjectData/MarioAnimation.szs");
     }();
     return ok;
 }
 
 bool want_flight_anim() {
-    return config().enabled && flight_anim_ok() && g.flying && clock_type::now() < g.flight_end;
+    return config().enabled && flight_anim_ok() && g.flying && now_s() < g.flight_end;
 }
 
 // "Flight" or "FlightB" for this flight, written into the spare page (8 bytes)
@@ -1058,19 +1007,19 @@ uint32_t flight_name() {
     if (!readable(FLIGHT_NAME, 8)) return 0;
     static const char names[2][8] = {"Flight", "FlightB"}; // zero-padded to 8
     const char *n = names[g.aggressive];
-    if (std::memcmp(recomp_mem + FLIGHT_NAME, n, 8) != 0)
-        std::memcpy(recomp_mem + FLIGHT_NAME, n, 8);
+    if (mod_memcmp(gptr(FLIGHT_NAME), n, 8) != 0)
+        mod_memcpy(gptr(FLIGHT_NAME), n, 8);
     return FLIGHT_NAME;
 }
 
 uint32_t anim_state = 0;     // air state whose anim we set to "Flight"
 uint32_t last_state = 0;     // air state seen last frame
-clock_type::time_point anim_last_air{};
+double anim_last_air = 0.0;
 
 // player->playAnim(SafeString{name}): [vtbl+8](player, &str), as the actions do.
-// The string goes below sp; every register is restored so the hook is invisible.
+// Every register is restored so the hook is invisible.
 bool play_anim(Ctx *ctx, uint32_t state, uint32_t name, uint32_t ret) {
-    uint32_t player = chain(state, {4, 4});
+    uint32_t player = chain(state, 4, 4);
     if (!name || !player || !readable(player, 4)) return false;
     uint32_t vt = rd32(player);
     if (!readable(vt + 8, 4)) return false;
@@ -1080,16 +1029,7 @@ bool play_anim(Ctx *ctx, uint32_t state, uint32_t name, uint32_t ret) {
         logged = true;
         FLOG("anim: player %08x vtable %08x play method %08x", player, vt, target);
     }
-    Ctx saved = *ctx;
-    uint32_t sp = (ctx->r[13] - 16) & ~7u;
-    wr32(sp, SAFESTRING_VTBL);
-    wr32(sp + 4, name);
-    ctx->r[0] = player;
-    ctx->r[1] = sp;
-    ctx->r[13] = sp;
-    ctx->r[14] = ret;
-    recomp_call_indirect(ctx, target);
-    *ctx = saved;
+    gcall(ctx, target, ret, player, safestring(2, name));
     return true;
 }
 } // namespace
@@ -1113,7 +1053,7 @@ extern "C" void sm3dl_flight_anim_air(Ctx *ctx, uint32_t ret) {
     p_sound_update(ctx, ret);
     p_meter_hud_update(ctx, ret);
     uint32_t state = ctx->r[4];
-    auto now = clock_type::now();
+    auto now = now_s();
     static uint32_t anim_mark = 0;
     bool new_air = !air_recent(anim_last_air, anim_mark, now);
     anim_last_air = now;
@@ -1158,7 +1098,7 @@ extern "C" void sm3dl_flight_bind(Ctx *ctx, uint32_t ret) {
     g.pmeter = 0.0;
     g.flying = false;
     g.measuring = false;
-    g.flight_end = clock_type::now();
+    g.flight_end = now_s();
     p_sound_update(ctx, ret);
     p_meter_hud_update(ctx, ret);
 }
@@ -1206,14 +1146,14 @@ extern "C" void sm3dl_frame_out(Ctx *ctx) {
     else if (rd8(self + 105) && side > half_w) need = half_w - side;
     if (need == 0.0f) return;
     Vec3 h{right.x, 0.0f, right.z}; // push horizontally along the screen
-    float hl = std::sqrt(h.x * h.x + h.z * h.z);
+    float hl = sqrtv(h.x * h.x + h.z * h.z);
     float along = hl > 0.0f ? dot(right, h) / hl : 0.0f;
     if (along < 0.3f) return;
-    if (std::fabs(need) > SQUISH) {
-        FLOG("frame out: %.0f behind the edge, squish count %u", std::fabs(need), rd32(self + 100) + 1);
+    if (fabsv(need) > SQUISH) {
+        FLOG("frame out: %.0f behind the edge, squish count %u", fabsv(need), rd32(self + 100) + 1);
         return;
     }
-    float move = std::clamp(need / along, -PUSH_MAX, PUSH_MAX);
+    float move = clampv(need / along, -PUSH_MAX, PUSH_MAX);
     pos.x += h.x / hl * move;
     pos.z += h.z / hl * move;
     write_vec(pos_at, pos);
@@ -1223,21 +1163,28 @@ extern "C" void sm3dl_frame_out(Ctx *ctx) {
     Vec3 old{pos.x - h.x / hl * move, pos.y, pos.z - h.z / hl * move};
     uint32_t found[8];
     int n = 0;
-    uint32_t lo = player > 0x400000 ? player - 0x400000 : 0, hi = player + 0x400000;
+#ifdef SM3DL_3DS
+    constexpr uint32_t SCAN = 0x10000; // a 3DS frame can't afford the PC's 8 MiB sweep
+#else
+    constexpr uint32_t SCAN = 0x400000;
+#endif
+    uint32_t lo = player > SCAN ? player - SCAN : 0, hi = player + SCAN;
     for (uint32_t page = lo & ~0xfffu; page < hi && n < 8; page += 0x1000) {
-        if (!mem::is_committed(page)) continue;
+        if (!mapped(page)) continue;
         for (uint32_t a = page; a < page + 0x1000 - 12 && n < 8; a += 4) {
-            if (a != pos_at && std::memcmp(recomp_mem + a, &old, 12) == 0) found[n++] = a;
+            if (a != pos_at && mod_memcmp(gptr(a), &old, 12) == 0) found[n++] = a;
         }
     }
     for (int i = 0; i < n; i++) write_vec(found[i], pos);
+#if MOD_LOG_ON
     static uint32_t pushes = 0;
     if (pushes++ % 15 == 0) {
         char list[160] = "";
         for (int i = 0, k = 0; i < n; i++)
             k += std::snprintf(list + k, sizeof list - k, " %08x(P%+d)", found[i], int(found[i] - player));
-        FLOG("frame out: pushed %.1f (%.0f behind), %d copies:%s", move, std::fabs(need), n, list);
+        FLOG("frame out: pushed %.1f (%.0f behind), %d copies:%s", move, fabsv(need), n, list);
     }
+#endif
     wr32(self + 100, 0xffffffffu); // the branch adds 1: count back to 0
 }
 
@@ -1268,7 +1215,7 @@ extern "C" void sm3dl_star_tick(Ctx *ctx) {
         acc = 0.0; ticks = extended = 0;
     }
     ++ticks;
-    double p = std::clamp(g.pmeter, 0.0, 1.0);
+    double p = clampv(g.pmeter, 0.0, 1.0);
     acc += p / (1.0 + p);
     if (acc >= 1.0 && left > 16) {
         acc -= 1.0;
@@ -1281,6 +1228,8 @@ extern "C" void sm3dl_star_tick(Ctx *ctx) {
         ticks = extended = 0;
     }
 }
+
+#ifndef SM3DL_3DS // the test hooks are PC only (tools/mod_hooks.py)
 
 // ---- testing: fixed reserve item -------------------------------------------
 // The reserve (touch-screen) item is PlayerRecord+8 (1 Super Mushroom, 2 Fire
@@ -1311,14 +1260,14 @@ extern "C" void sm3dl_test_stock(Ctx *ctx, uint32_t ret) {
     empty_frames = 0;
     // the full pickup path: record, button "Got", and the item flying into the
     // slot (that animation is what moves the button on to Get / Wait)
-    uint32_t stocker = guest_call(ctx, GET_SCENE_OBJ, ret, 18);
+    uint32_t stocker = gcall(ctx, GET_SCENE_OBJ, ret, 18);
     if (stocker) stocker -= 8;
     uint32_t player = game_player();
     if (!stocker || !readable(stocker + 12, 4) || rd32(stocker + 12) != button || !player) {
         FLOG("test: reserve refill skipped (stocker %08x, button %08x)", stocker, button);
         return;
     }
-    guest_call(ctx, STOCKER_GOT, ret, stocker, uint32_t(item), rd32(player + 20) + 4, 0);
+    gcall(ctx, STOCKER_GOT, ret, stocker, uint32_t(item), rd32(player + 20) + 4, 0);
     FLOG("test: reserve refilled with item %d (button %08x)", item, button);
 }
 
@@ -1345,9 +1294,9 @@ extern "C" void sm3dl_test_star_coins(uint32_t slot) {
         return;
     }
     int16_t v;
-    std::memcpy(&v, recomp_mem + slot + 64, 2);
-    const int16_t now = int16_t(std::clamp(int(v) + add, 0, 999));
-    std::memcpy(recomp_mem + slot + 64, &now, 2);
+    mod_memcpy(&v, gptr(slot + 64), 2);
+    const int16_t now = int16_t(clampv(int(v) + add, 0, 999));
+    mod_memcpy(gptr(slot + 64), &now, 2);
     if (FILE *f = std::fopen(STAR_COIN_MARKER, "w")) {
         std::fprintf(f, "SM3DL_TEST_STAR_COINS gave %d star coins (%d -> %d). Delete this file to give them again.\n",
                      add, int(v), int(now));
@@ -1355,3 +1304,5 @@ extern "C" void sm3dl_test_star_coins(uint32_t slot) {
     }
     FLOG("test: star coins %d -> %d (slot %08x)", int(v), int(now), slot);
 }
+
+#endif // SM3DL_3DS
