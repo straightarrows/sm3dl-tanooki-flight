@@ -82,7 +82,8 @@ def build_romfs(rom, out_romfs, verbose=False):
         for script, args in STEPS:
             log(f'Building {script[:-3].replace("build_", "")}...')
             cmd = [sys.executable, str(HERE / script)] + [a.format(src=src, out=out) for a in args]
-            r = subprocess.run(cmd, capture_output=True, text=True, cwd=tmp)
+            r = subprocess.run(cmd, capture_output=True, text=True, cwd=tmp,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))  # quiet under the GUI
             if verbose or r.returncode:
                 sys.stdout.write(r.stdout)
                 sys.stderr.write(r.stderr)
