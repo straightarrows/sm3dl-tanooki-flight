@@ -185,3 +185,9 @@ right axis (max 60/frame) and sets the counter to -1. More than 150 out (a wall
 held him back, or a camera cut): no push, original count -> squish/kill. Bottom
 miss: original kill. 2-Airship: plain FrameOutChecker 168 (left only), on while
 SwitchKeepOnArea 9/20 hold switch 44.
+
+## Pause menu P-sound icon
+- Layout screen/update come from LayoutData/<archive>/InitLayoutActor.byml (Executor Update/Draw names, matched against the execute tables). PauseSoundToggleIcon = CounterPowerMeterRun-style copy of CounterTimeLimitMini with PauseMenu's byml (Update 2D pause-ignored, Draw 2D pause bottom screen), lyt width 320, root (73, 98+105*1.4) scale 1.4 (icon left of Mario's head; root scale also scales the -105 child offset); glyphs U+E003/E004 = P-wing lit/unlit + speaker.
+- Made next to the HUD counter at player init; shown from a hook in PauseMenuLayoutActor exeSelect (0x32153c `mov r4, r0`, r0 = menu), hidden by the next gameplay frame.
+- Touch: list = *0x3e26bc, [list+208] count, X = [[list+216]]; [X+16] bit0 hold, bit1 trigger, bit2 release. Position (floats, bottom-screen pixels) via 0x1d7a3c(0) (= X+4+272). Layout space = (x-160, 120-y).
+- Switch is RAM only (sm3ds_options bit 0 / PC static): on at every boot.

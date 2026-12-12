@@ -132,7 +132,7 @@ class App:
         self.rom = tk.StringVar()
         self.target = tk.StringVar(value='3ds')
         self.out = tk.StringVar()
-        self.row(card, '1', 'Your ROM', 'Decrypted European ROM (.3ds, .cci or .cxi)', self.rom, self.pick_rom)
+        self.row(card, '1', 'Your ROM', 'Decrypted European or USA ROM (.3ds, .cci or .cxi)', self.rom, self.pick_rom)
         tf = tk.Frame(card, bg=CARD)
         tf.pack(fill='x', padx=14, pady=(4, 2))
         tk.Label(tf, text='2', font=self.f_big, fg='white', bg=BUTTON, width=2).pack(side='left')
@@ -269,18 +269,16 @@ class App:
             self.tail.speed = 3.0
         self.button.config(text='Patching...', bg=SOFT, cursor='watch')
         self.say('')
-        threading.Thread(target=self.work, args=(Path(rom), Path(out), target), daemon=True).start()
+        threading.Thread(target=self.work, args=(Path(rom), Path(out), target),
+                         daemon=True).start()
 
     def work(self, rom, out, target):
         patcher.log = lambda m: self.q.put(('log', m))
         try:
-            self.q.put(('log', 'Checking the ROM...'))
-            rom = patcher.validate_decrypted_rom(rom)
+            patcher.patch(rom, target, out)
             if target == 'pc':
-                patcher.build_romfs(rom, out / 'userdata' / 'mods' / patcher.TITLE.lower() / 'romfs')
                 self.q.put(('done', (out, 'All set! Start the PC game and get flying.')))
             else:
-                patcher.build_3ds(rom, out)
                 self.q.put(('done', (out, 'All set! Copy the "luma" folder to the root of your SD card, then '
                                           'hold SELECT while turning the 3DS on and tick "Enable game patching".')))
         except Exception as e:  # shown in the window, not a console

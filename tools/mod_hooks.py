@@ -55,6 +55,9 @@ HOOKS = [
     hook([0x00132688], 0xe28dd0a8, 'add sp, sp, #168',
          ['extern void sm3dl_hud_player_init(Ctx *, uint32_t); sm3dl_hud_player_init(ctx, {addr});'],
          comment=['P-meter HUD: the counter layout is made at the end of PlayerActor init.']),
+    hook([0x0032153c], 0xe1a04000, 'mov r4, r0 (PauseMenuLayoutActor exeSelect)',
+         ['extern void sm3dl_pause_select(Ctx *, uint32_t); sm3dl_pause_select(ctx, {addr});'],
+         comment=['P-sound icon: shown and tapped on the in-level pause menu bottom screen.']),
     hook([0x001c2b04], 0xe3500001, 'cmp r0, #1',
          ['extern uint32_t sm3dl_flight_view_keep(uint32_t); ctx->r[0] = sm3dl_flight_view_keep(ctx->r[0]);'],
          comment=['Flight culling: ViewCtrlArea flags, SwitchKeepOnArea switches and',
@@ -77,8 +80,25 @@ HOOKS = [
 ]
 
 
-def hooks_for(platform):
-    return [h for h in HOOKS if platform in h['platforms']]
+# Game versions. Addresses in this file and in src/mod_flight.cpp are the European game's. The USA
+# game's code is the same with everything from 0x110000 on 8 bytes lower (the same instruction words;
+# read-only data and data keep their addresses), checked for every address the mod uses.
+REGIONS = {
+    'eur': {'name': 'Europe', 'product': 'CTR-P-AREP', 'title': '0004000000053F00', 'text_shift': 0,
+            'text_size': 0x2a1784},
+    'usa': {'name': 'USA', 'product': 'CTR-P-AREE', 'title': '0004000000054000', 'text_shift': 8,
+            'text_size': 0x2a177c},
+}
+
+
+def game_addr(addr, region):
+    """A European game-code address in the given version of the game."""
+    return addr - REGIONS[region]['text_shift'] if 0x110000 <= addr < 0x3a2000 else addr
+
+
+def hooks_for(platform, region='eur'):
+    return [dict(h, addrs=[game_addr(a, region) for a in h['addrs']])
+            for h in HOOKS if platform in h['platforms']]
 
 
 def rust_hooks(indent=' ' * 12):

@@ -22,6 +22,8 @@
 //   SM3DL_FLIGHT_ANY_FORM=1  allow flight in every power-up (testing)
 //   SM3DL_FLIGHT_MAX_HEIGHT=N  no lift more than N units above the takeoff point
 //                              (0 = no limit; the log prints the height reached)
+//   SM3DL_P_SOUND=0          no P-meter sound (the HUD stays)
+//   SM3DL_FLUTTER=0          no flap sound on each tap in flight
 //
 // The same source builds the 3DS code patch (SM3DL_3DS, tools/build_3ds_payload.py):
 // no C++ library, everything platform-specific goes through src/mod_platform.h.
@@ -188,6 +190,7 @@ bool readable(uint32_t addr, uint32_t size) {
     return addr >= 0x1000 && mapped(addr) && mapped(addr + size - 1);
 }
 
+
 Vec3 read_vec(uint32_t a) {
     Vec3 v;
     mod_memcpy(&v, gptr(a), sizeof v);
@@ -272,8 +275,8 @@ int power_up_any(uint32_t holder) {
 // On 3DS: the same two calls from the existing ground and air hooks.
 namespace {
 #define P_SOUND_NAME MOD_P_SOUND_NAME // "SePmDashLoopStartBak2\0", 22 bytes
-constexpr uint32_t START_SE = 0x27109c;
-constexpr uint32_t STOP_SE = 0x273b1c;
+constexpr uint32_t START_SE = TX(0x27109c);
+constexpr uint32_t STOP_SE = TX(0x273b1c);
 constexpr uint32_t P_SOUND_FADE = 6;         // frames
 constexpr uint32_t SAFESTRING_VTBL_SE = 0x3d9c3c;
 const char P_SOUND[] = "SePmDashLoopStartBak2";
@@ -289,6 +292,7 @@ uint32_t safestring(int slot, uint32_t chars) {
 }
 uint32_t p_sound_iface = 0;
 
+// the sound archive is installed (the pause icon's on/off switch is checked per frame)
 bool p_sound_ok() {
     static const bool ok = [] {
         if (!env_flag("SM3DL_P_SOUND", true)) return false;
@@ -323,6 +327,35 @@ uint32_t audio_iface(uint32_t player) {
     return actor_iface(player);
 }
 
+// Mod clock: real time minus the time spent paused, so a pause does not eat the flight time or
+// the P-meter. The gameplay hooks (ground, air) call play_frame() first; the pause menu's Select
+// hook calls pause_frame(). The pause lasts from the last gameplay frame before it to the first one
+// after it (less one frame).
+double pause_offset = 0.0, pause_from = 0.0, last_play = 0.0;
+double game_s() { return now_s() - pause_offset; }
+void play_frame() {
+    double t = now_s();
+    if (pause_from > 0.0) {
+        double gap = t - pause_from - 1.0 / 30.0;
+        if (gap > 0.0) pause_offset += gap;
+        pause_from = 0.0;
+    }
+    last_play = t;
+}
+void pause_frame() {
+    if (pause_from == 0.0) pause_from = last_play > 0.0 ? last_play : now_s();
+}
+
+// Flutter: each tap of the jump button in flight plays the tanooki float's flap sounds, as the
+// game's FallSlowly action does from SoundDataBase Player.byml (F at anim frame 1, L at 5; the
+// Flight anim has no sound list of its own): F at the tap, L FLUTTER_L_DELAY later.
+// Only while the P-meter sound is off: with it on, flight sounds like SMB3 (just the P sound).
+#define FLUTTER_NAME MOD_FLUTTER_NAME
+const char FLUTTER[] = "SePmRaccoonFallSlowlyF"; // last letter F or L
+constexpr double FLUTTER_L_DELAY = 4.0 / 30.0;    // 4 game frames
+bool flutter_now = false;                         // set by a tap in sm3dl_flight_air
+double flutter_l_at = 0.0;                        // 0: no L pending
+
 void call_se(Ctx *ctx, uint32_t fn, uint32_t iface, uint32_t ret, uint32_t fade) {
     if (!readable(P_SOUND_NAME, sizeof P_SOUND)) return;
     if (mod_memcmp(gptr(P_SOUND_NAME), P_SOUND, sizeof P_SOUND) != 0)
@@ -330,6 +363,22 @@ void call_se(Ctx *ctx, uint32_t fn, uint32_t iface, uint32_t ret, uint32_t fade)
     gcall(ctx, fn, ret, iface, safestring(0, P_SOUND_NAME), fade);
 }
 } // namespace
+
+// from the air hook (it has the register frame), once per frame
+void flutter_update(Ctx *ctx, uint32_t ret) {
+    double now = game_s();
+    bool f = flutter_now, l = flutter_l_at > 0.0 && now >= flutter_l_at;
+    flutter_now = false;
+    if (!f && !l) return;
+    flutter_l_at = f ? now + FLUTTER_L_DELAY : 0.0;
+    if (!config().enabled || !env_flag("SM3DL_FLUTTER", true)) return;
+    if (p_sound_ok() && p_sound_option()) return; // as in SMB3: in flight only the P sound is heard
+    uint32_t iface = audio_iface(game_player());
+    if (!iface || !readable(FLUTTER_NAME, sizeof FLUTTER)) return;
+    mod_memcpy(gptr(FLUTTER_NAME), FLUTTER, sizeof FLUTTER);
+    wr8(FLUTTER_NAME + sizeof FLUTTER - 2, f ? 'F' : 'L');
+    gcall(ctx, START_SE, ret, iface, safestring(0, FLUTTER_NAME), 0);
+}
 
 // from the ground and air hooks, once per frame
 void p_sound_update(Ctx *ctx, uint32_t ret) {
@@ -350,8 +399,8 @@ void p_sound_update(Ctx *ctx, uint32_t ret) {
         logged_none = true;
         FLOG("P sound: no audio interface for player %08x", player);
     }
-    bool want = config().enabled && iface &&
-                (g.pmeter >= 1.0 || (g.flying && now_s() < g.flight_end));
+    bool want = config().enabled && iface && p_sound_option() &&
+                (g.pmeter >= 1.0 || (g.flying && game_s() < g.flight_end));
     if (want == p_sound_on) return;
     if (want) {
         call_se(ctx, START_SE, iface, ret, 0);
@@ -381,11 +430,11 @@ void p_sound_update(Ctx *ctx, uint32_t ret) {
 namespace {
 #define HUD_ARCHIVE_NAME MOD_HUD_ARCHIVE_NAME // "CounterPowerMeterRun\0"
 #define HUD_TEXT MOD_HUD_TEXT                 // UTF-16 meter text
-constexpr uint32_t HUD_SJIS_NAME = 0x194ab8;    // CounterTimeLimitMini's display name
-constexpr uint32_t ALLOC_CURRENT_HEAP = 0x2932b0;
-constexpr uint32_t MAKE_LAYOUT = 0x27569c;
-constexpr uint32_t SET_PANE_STRING = 0x27bf34;
-constexpr uint32_t PANE_NAME = 0x2578ac;        // "TxtTime"
+constexpr uint32_t HUD_SJIS_NAME = TX(0x194ab8);    // CounterTimeLimitMini's display name
+constexpr uint32_t ALLOC_CURRENT_HEAP = TX(0x2932b0);
+constexpr uint32_t MAKE_LAYOUT = TX(0x27569c);
+constexpr uint32_t SET_PANE_STRING = TX(0x27bf34);
+constexpr uint32_t PANE_NAME = TX(0x2578ac);        // "TxtTime"
 constexpr uint32_t COUNTER_VTBL[3] = {0x3ced30, 0x3ced60, 0x3ced74};
 constexpr uint32_t COUNTER_SIZE = 48;
 const char HUD_LAYOUT[] = "CounterPowerMeterRun";
@@ -394,7 +443,7 @@ constexpr double HUD_HIDE_DELAY = 1.0; // empty this long -> hide
 constexpr double HUD_FLASH = 0.0625;   // P flash half-period (8 Hz)
 
 struct HudEntry {
-    uint32_t player = 0, counter = 0;
+    uint32_t player = 0, counter = 0, toggle = 0; // toggle: the pause menu's P-sound icon
 };
 HudEntry hud[4];
 int hud_next = 0;
@@ -423,13 +472,107 @@ void set_text(Ctx *ctx, uint32_t counter, uint32_t ret) {
     gcall(ctx, SET_PANE_STRING, ret, counter, safestring(1, PANE_NAME), HUD_TEXT, 0);
 }
 
-uint32_t hud_for(uint32_t player) {
+uint32_t hud_for(uint32_t player, bool toggle = false) {
     if (!player) return 0;
     for (auto &e : hud)
-        if (e.player == player) return e.counter;
+        if (e.player == player) return toggle ? e.toggle : e.counter;
     return 0;
 }
+
+// a CounterTimeLimitMini-class layout from LayoutData/<name>.szs, made hidden
+uint32_t make_counter(Ctx *ctx, uint32_t ret, uint32_t lytinfo, uint32_t name_at, const char *name, uint32_t size) {
+    mod_memcpy(gptr(name_at), name, size);
+    uint32_t mem = gcall(ctx, ALLOC_CURRENT_HEAP, ret, COUNTER_SIZE);
+    if (!mem || !readable(mem, COUNTER_SIZE)) {
+        FLOG("P-meter HUD: no memory");
+        return 0;
+    }
+    uint32_t counter = gcall(ctx, MAKE_LAYOUT, ret, mem, HUD_SJIS_NAME, name_at, lytinfo, 0);
+    if (!counter || !readable(counter, COUNTER_SIZE)) return 0;
+    for (int i = 0; i < 3; i++) wr32(counter + 4 * i, COUNTER_VTBL[i]);
+    counter_method(ctx, counter, 2, ret); // kill: hidden until wanted
+    return counter;
+}
+
+// P-sound icon (tools/build_p_meter_hud.py): PauseSoundToggleIcon is the same counter layout
+// with PauseMenu's InitLayoutActor.byml (update "2D (pause ignored)", draw "2D pause (bottom
+// screen)"), so it draws on the pause menu's bottom screen, left of Mario's head. It shows
+// the P-wing with a speaker, lit (U+E003) while the P-meter sound is on, unlit (U+E004) while off;
+// a tap on it flips the switch. Shown from the in-level pause menu's Select nerve
+// (PauseMenuLayoutActor exeSelect 0x321538, r0 = the menu), hidden again by the first
+// gameplay frame (p_meter_hud_update).
+// Touch: controller list *0x3e26bc, [list+208] count, X = [[list+216]]; hold = [X+16] bit 0;
+// the position (bottom screen pixels, floats) via 0x1d7a3c(0), as the ButtonSet judge does.
+#define PS_ARCHIVE_NAME MOD_PS_ARCHIVE_NAME
+#define PS_TEXT MOD_PS_TEXT
+const char PS_LAYOUT[] = "PauseSoundToggleIcon";
+constexpr uint32_t CONTROLLERS = 0x3e26bc;
+constexpr uint32_t TOUCH_POS = TX(0x1d7a3c);
+// touch box (bottom screen pixels) around the icon at (233, 22), left of Mario's head
+constexpr float PS_X0 = 207.0f, PS_X1 = 259.0f, PS_Y1 = 50.0f;
+uint32_t ps_counter = 0;                     // icon the state below belongs to
+bool ps_shown = false, ps_text_on = false, ps_was_down = true;
+
+bool p_toggle_ok() {
+    static const bool ok = env_flag("SM3DL_P_SOUND_ICON", true) &&
+                           mod_file_ok("LayoutData/PauseSoundToggleIcon.szs");
+    return ok;
+}
+
+bool touch_down() {
+    uint32_t list = rd32(CONTROLLERS);
+    if (!list || !readable(list + 208, 12) || rd32(list + 208) == 0) return false;
+    uint32_t arr = rd32(list + 216);
+    if (!arr || !readable(arr, 4)) return false;
+    uint32_t x = rd32(arr);
+    return x && readable(x + 16, 4) && (rd32(x + 16) & 1) != 0;
+}
+
+void ps_set_text(Ctx *ctx, uint32_t counter, uint32_t ret) {
+    char16_t text[2] = {p_sound_option() ? u'\uE003' : u'\uE004', 0};
+    mod_memcpy(gptr(PS_TEXT), text, sizeof text);
+    gcall(ctx, SET_PANE_STRING, ret, counter, safestring(1, PANE_NAME), PS_TEXT, 0);
+    ps_text_on = p_sound_option();
+}
+
+void ps_hide(Ctx *ctx, uint32_t ret) {
+    if (!ps_shown) return;
+    ps_shown = false;
+    uint32_t counter = hud_for(game_player(), true);
+    if (counter == ps_counter && counter && readable(counter, COUNTER_SIZE)) counter_method(ctx, counter, 2, ret);
+}
 } // namespace
+
+// PauseMenuLayoutActor exeSelect (0x32153c, mov r4, r0), every step the menu waits for a choice
+extern "C" void sm3dl_pause_select(Ctx *ctx, uint32_t ret) {
+    pause_frame(); // the mod clock stops (also with the icon off)
+    if (!config().enabled || !p_toggle_ok()) return;
+    uint32_t counter = hud_for(game_player(), true);
+    if (counter != ps_counter) {
+        ps_counter = counter;
+        ps_shown = false;
+    }
+    if (!counter || !readable(counter, COUNTER_SIZE) || rd32(counter) != COUNTER_VTBL[0]) return;
+    if (!ps_shown) {
+        counter_method(ctx, counter, 1, ret); // appear
+        ps_shown = true;
+        ps_was_down = true; // a finger already down when the menu opened is not a tap
+        ps_set_text(ctx, counter, ret);
+    }
+    bool down = touch_down();
+    if (down && !ps_was_down) {
+        uint32_t pos = gcall(ctx, TOUCH_POS, ret, 0);
+        if (pos && readable(pos, 8)) {
+            float x = rd_f32(pos), y = rd_f32(pos + 4);
+            if (x >= PS_X0 && x < PS_X1 && y < PS_Y1) {
+                set_p_sound_option(!p_sound_option());
+                FLOG("P sound: %s from the pause menu", p_sound_option() ? "on" : "off");
+            }
+        }
+    }
+    ps_was_down = down;
+    if (ps_text_on != p_sound_option()) ps_set_text(ctx, counter, ret);
+}
 
 // end of PlayerActor init (0x132688, add sp, sp, #168): r4 = the player
 extern "C" void sm3dl_hud_player_init(Ctx *ctx, uint32_t ret) {
@@ -442,26 +585,21 @@ extern "C" void sm3dl_hud_player_init(Ctx *ctx, uint32_t ret) {
     uint32_t info = rd32(sp + 180);
     if (!readable(info + 4, 4)) return;
     uint32_t lytinfo = rd32(info + 4);
-    if (!lytinfo || !readable(lytinfo, 4) || !readable(HUD_ARCHIVE_NAME, 0x60)) return;
-    mod_memcpy(gptr(HUD_ARCHIVE_NAME), HUD_LAYOUT, sizeof HUD_LAYOUT);
-
-    uint32_t mem = gcall(ctx, ALLOC_CURRENT_HEAP, ret, COUNTER_SIZE);
-    if (!mem || !readable(mem, COUNTER_SIZE)) {
-        FLOG("P-meter HUD: no memory");
-        return;
-    }
-    uint32_t counter = gcall(ctx, MAKE_LAYOUT, ret, mem, HUD_SJIS_NAME, HUD_ARCHIVE_NAME, lytinfo, 0);
-    if (!counter || !readable(counter, COUNTER_SIZE)) return;
-    for (int i = 0; i < 3; i++) wr32(counter + 4 * i, COUNTER_VTBL[i]);
-    counter_method(ctx, counter, 2, ret); // kill: hidden until the meter moves
-    hud[hud_next] = {player, counter};
+    if (!lytinfo || !readable(lytinfo, 4) || !readable(HUD_ARCHIVE_NAME, 0x80)) return;
+    uint32_t counter = make_counter(ctx, ret, lytinfo, HUD_ARCHIVE_NAME, HUD_LAYOUT, sizeof HUD_LAYOUT);
+    if (!counter) return;
+    uint32_t toggle = 0;
+    if (p_toggle_ok() && p_sound_ok())
+        toggle = make_counter(ctx, ret, lytinfo, PS_ARCHIVE_NAME, PS_LAYOUT, sizeof PS_LAYOUT);
+    hud[hud_next] = {player, counter, toggle};
     hud_next = (hud_next + 1) % 4;
-    FLOG("P-meter HUD: counter %08x for player %08x", counter, player);
+    FLOG("P-meter HUD: counter %08x, P-sound icon %08x for player %08x", counter, toggle, player);
 }
 
 // from the ground and air hooks, once per frame
 void p_meter_hud_update(Ctx *ctx, uint32_t ret) {
     if (!p_meter_hud_ok()) return;
+    ps_hide(ctx, ret); // back in the game: the pause menu is gone
     uint32_t counter = hud_for(game_player());
     if (counter != hud_counter) { // new scene: the counter starts hidden
         hud_counter = counter;
@@ -470,7 +608,7 @@ void p_meter_hud_update(Ctx *ctx, uint32_t ret) {
     }
     if (!counter || !readable(counter, COUNTER_SIZE) || rd32(counter) != COUNTER_VTBL[0]) return;
 
-    auto now = now_s();
+    auto now = game_s();
     bool window = g.flying && now < g.flight_end;
     int lit;
     bool p_on;
@@ -501,7 +639,7 @@ void p_meter_hud_update(Ctx *ctx, uint32_t ret) {
     if (!want) return;
     char16_t text[HUD_ARROWS + 2] = {};
     for (int i = 0; i < HUD_ARROWS; i++) text[i] = i < lit ? u'' : u'';
-    text[HUD_ARROWS] = p_on ? u'p' : u'';
+    text[HUD_ARROWS] = p_on ? u'p' : u'\uE002';
     if (mod_memcmp(text, hud_text, sizeof text) == 0) return;
     mod_memcpy(hud_text, text, sizeof text);
     set_text(ctx, counter, ret);
@@ -524,9 +662,50 @@ bool star_active() {
     return star && readable(star + 25, 1) && rd8(star + 25) != 0;
 }
 
+#ifdef SM3DS_DIAG
+// hardware test build (SM3DS_DIAG=1 tools/build_3ds_payload.py): every hook call counts (generated
+// hooks.c), and 25 s after the first one the game stops on an undefined instruction with a snapshot
+// in a local array, which the Luma3DS crash dump's stack copy holds (between D1A6D1A6 and D1A6E00D)
+uint32_t diag_controller = 0;
+extern "C" uint32_t sm3ds_diag[2];
+extern "C" uint32_t sm3ds_hook_count[16];
+extern "C" void sm3ds_diag_tick() {
+    static double first = 0.0;
+    double t = now_s();
+    if (first == 0.0) first = t;
+    if (t - first < 25.0) return;
+    volatile uint32_t snap[32];
+    snap[0] = 0xd1a6d1a6u;
+    for (int i = 0; i < 16; i++) snap[1 + i] = sm3ds_hook_count[i];
+    uint32_t c = diag_controller;
+    bool c_ok = readable(c + 20, 4);
+    snap[17] = sm3ds_diag[0] | (sm3ds_diag[1] << 16);
+    snap[18] = c;
+    snap[19] = c_ok;
+    snap[20] = c_ok ? rd32(c + 20) : 0xeeeeeeeeu;
+    snap[21] = g.ground_calls;
+    snap[22] = g.air_frames;
+    snap[23] = uint32_t(g.pmeter * 1000.0);
+    snap[24] = uint32_t(power_up_any(0));
+    snap[25] = game_player();
+    snap[26] = (g.seen_ground ? 1 : 0) | (g.seen_air ? 2 : 0) | (g.was_air ? 4 : 0) | (g.flying ? 8 : 0) |
+               (g.aloft ? 16 : 0) | (star_active() ? 32 : 0) | (config().enabled ? 64 : 0) |
+               (p_sound_option() ? 128 : 0);
+    snap[27] = uint32_t(int32_t((game_s() - g.landed_at) * 1000.0));
+    snap[28] = uint32_t(int32_t((t - first) * 1000.0));
+    snap[29] = uint32_t(int32_t(g.last_mode));
+    snap[30] = sm3ds_options;
+    snap[31] = 0xd1a6e00du;
+    register volatile uint32_t *r0 __asm__("r0") = snap;
+    __asm__ volatile(".word 0xe7f000f0" : : "r"(r0) : "memory");
+    __builtin_unreachable();
+}
+#endif
+
 // once per frame from the ground move controller
 extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
     HOOK_TIMER;
+    play_frame();
     frame_start();
 #if MOD_LOG_ON
     if (config().log) {
@@ -551,8 +730,11 @@ extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
     }
 #endif
     uint32_t controller = ctx->r[4];
+#ifdef SM3DS_DIAG
+    diag_controller = controller;
+#endif
     if (!config().enabled || !readable(controller + 20, 4)) return;
-    auto now = now_s();
+    auto now = game_s();
     double dt = g.seen_ground ? (now - g.last_ground) : 0.0;
     if (dt > 0.1) dt = 0.1; // pause, loading, menus
     g.last_ground = now;
@@ -610,13 +792,14 @@ extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
 // end of the shared air control, once per frame while airborne
 extern "C" void sm3dl_flight_air(uint32_t state) {
     HOOK_TIMER;
+    play_frame();
     if (!config().enabled || !readable(state + 4, 4)) return;
     uint32_t holder = rd32(state + 4);
     if (!readable(holder, 4)) return;
     uint32_t actor = rd32(holder);
     if (!readable(actor + 24, 24) || !readable(actor + 108, 12)) return;
 
-    auto now = now_s();
+    auto now = game_s();
     bool was_airborne = g.seen_air && air_recent(g.last_air, g.air_mark, now);
     g.last_air = now;
     g.air_mark = g.ground_calls;
@@ -744,7 +927,10 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
     }
 
     if (tapped) FLOG("tap: lift");
-    if (tapped) g.lift_end = now + LIFT_TIME;
+    if (tapped) {
+        g.lift_end = now + LIFT_TIME;
+        flutter_now = true; // the flap sound plays from sm3dl_flight_anim_air
+    }
 
     bool too_high = config().max_height > 0.0f &&
                     height - g.takeoff_height >= config().max_height;
@@ -777,7 +963,7 @@ extern "C" void sm3dl_flight_air(uint32_t state) {
 // (no player hook for LOST_PLAYER) ends it even without a landing
 static bool aloft_now() {
     if (!g.aloft) return false;
-    auto now = now_s();
+    auto now = game_s();
     if ((now - g.last_air) > LOST_PLAYER && (now - g.last_ground) > LOST_PLAYER) {
         g.aloft = false;
         g.climb = 0.0f;
@@ -984,8 +1170,8 @@ extern "C" uint32_t sm3dl_flight_clip(uint32_t info, uint32_t clipped) {
 // player's anim-by-name method from the end of the shared air control.
 namespace {
 #define FLIGHT_NAME MOD_FLIGHT_NAME            // "Flight\0" / "FlightB\0" (mod data block)
-constexpr uint32_t FALLSLOWLY_NAME = 0x1b8edc; // the game's own "FallSlowly" string
-constexpr uint32_t FALL_NAME = 0x2592d4;       // the game's own "Fall" string
+constexpr uint32_t FALLSLOWLY_NAME = TX(0x1b8edc); // the game's own "FallSlowly" string
+constexpr uint32_t FALL_NAME = TX(0x2592d4);       // the game's own "Fall" string
 // FallSlowly action vtable pointer as stored in the object (ctor 0x1b9054 loads
 // it from 0x1b907c). 0x3d1100 is 3 entries in (the update/start slots), not the vptr.
 constexpr uint32_t FALLSLOWLY_VTBL = 0x3d10f4;
@@ -999,7 +1185,7 @@ bool flight_anim_ok() {
 }
 
 bool want_flight_anim() {
-    return config().enabled && flight_anim_ok() && g.flying && now_s() < g.flight_end;
+    return config().enabled && flight_anim_ok() && g.flying && game_s() < g.flight_end;
 }
 
 // "Flight" or "FlightB" for this flight, written into the spare page (8 bytes)
@@ -1052,8 +1238,9 @@ extern "C" void sm3dl_flight_anim_air(Ctx *ctx, uint32_t ret) {
     HOOK_TIMER;
     p_sound_update(ctx, ret);
     p_meter_hud_update(ctx, ret);
+    flutter_update(ctx, ret);
     uint32_t state = ctx->r[4];
-    auto now = now_s();
+    auto now = game_s();
     static uint32_t anim_mark = 0;
     bool new_air = !air_recent(anim_last_air, anim_mark, now);
     anim_last_air = now;
@@ -1088,17 +1275,17 @@ extern "C" void sm3dl_flight_bind(Ctx *ctx, uint32_t ret) {
     HOOK_TIMER;
     if (!config().enabled) return;
     uint32_t caller = ctx->r[14] - 4;
-    bool keep = caller == 0x127350    // Trampoline
-             || caller == 0x147278    // BlockNoteSuper launch
-             || caller == 0x147ddc    // BlockNote
-             || caller == 0x1772a4    // tree climb
-             || caller == 0x2d9264;   // pole / rope
+    bool keep = caller == TX(0x127350)    // Trampoline
+             || caller == TX(0x147278)    // BlockNoteSuper launch
+             || caller == TX(0x147ddc)    // BlockNote
+             || caller == TX(0x1772a4)    // tree climb
+             || caller == TX(0x2d9264);   // pole / rope
     FLOG("bind from %08x: %s", caller, keep ? "P-meter kept" : "P-meter reset");
     if (keep) return;
     g.pmeter = 0.0;
     g.flying = false;
     g.measuring = false;
-    g.flight_end = now_s();
+    g.flight_end = game_s();
     p_sound_update(ctx, ret);
     p_meter_hud_update(ctx, ret);
 }
@@ -1241,8 +1428,8 @@ extern "C" void sm3dl_star_tick(Ctx *ctx) {
 // got handler 0x255c78 (record, setGot 0x1589e8, then the item flies into the
 // slot; setting the record and setGot alone left the button stuck in Got).
 namespace {
-constexpr uint32_t GET_SCENE_OBJ = 0x2775c0;  // (id); the ItemStocker is id 18, minus 8
-constexpr uint32_t STOCKER_GOT = 0x255c78;    // (stocker, item, &world pos, 0), as the pickups call it
+constexpr uint32_t GET_SCENE_OBJ = TX(0x2775c0);  // (id); the ItemStocker is id 18, minus 8
+constexpr uint32_t STOCKER_GOT = TX(0x255c78);    // (stocker, item, &world pos, 0), as the pickups call it
 constexpr uint32_t BUTTON_ITEM_STOCK_VTBL = 0x3c9d48; // stored by its ctor 0x158a08
 constexpr int TEST_STOCK_DELAY = 30; // game frames empty before the refill (1 s)
 } // namespace

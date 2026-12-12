@@ -3,19 +3,22 @@
     python tools/sm3dl_patcher.py YourRom.3ds --target pc  --out dist
     python tools/sm3dl_patcher.py YourRom.3ds --target 3ds --out SD
 
-Input: a decrypted European ROM (CTR-P-AREP) as .3ds, .cci or .cxi (the same ROM the PC builder takes).
+Input: a decrypted ROM as .3ds, .cci or .cxi:
+  European (CTR-P-AREP): PC and 3DS (the PC recomp only runs the European game)
+  USA (CTR-P-AREE, Rev 1): 3DS
 Every game file the mod changes is rebuilt from that ROM; nothing from Nintendo ships with the tool,
 only the mod's own data in mod/ (flight poses, P-meter sound).
 
 Output under --out:
   pc:  userdata/mods/0004000000053f00/romfs/...   (the PC recomp's mod folder; --out dist for a build)
-  3ds: luma/titles/0004000000053F00/code.bin, exheader.bin, romfs/...
+  3ds: luma/titles/<title>/code.bin, exheader.bin, romfs/...  (0004000000053F00 EUR, 0004000000054000 USA)
        (Luma3DS game patching; copy luma/ to the SD card root and turn on
         "Enable game patching" in the Luma3DS configuration menu)
 The 3DS game code patch is our own code only (mod/3ds/, built by tools/build_3ds_payload.py); it is
 placed after the game's data and hooked in with branches, see place_payload.
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -28,16 +31,21 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
-from cartridge import read_at, read_cartridge, read_partition, unpack_code, validate_decrypted_rom  # noqa: E402
+from cartridge import (ROM_TYPES, printable_ascii, read_at, read_cartridge, read_partition,  # noqa: E402
+                       unpack_code, validate_decrypted_rom)
+from mod_hooks import REGIONS  # noqa: E402
 from romfs import RomFS  # noqa: E402
 
-TITLE = '0004000000053F00'
+TITLE = REGIONS['eur']['title']  # the PC recomp's
+# decompressed code.bin of the supported versions without a full-ROM check in cartridge.py
+CODE_SHA256 = {'usa': 'c705711154b1c514d7a0b5d133fabff42834110b198bd4cf86397d0d1c1597e9'}  # Rev 1
 # RomFS files the mod builders read
 NEEDED = [
     'ObjectData/MarioAnimation.szs',
     'ObjectData/MarioRaccoonDogTailAnimation.szs',
     'StageData/*.szs',
     'LayoutData/CounterTimeLimitMini.szs',
+    'LayoutData/PauseMenu.szs',  # its InitLayoutActor.byml, for the pause menu's P-sound icon
     'LocalizedData/*/LayoutData/Font.szs',
     'SoundData/RedPepperSound.bcsar',
 ]
@@ -54,8 +62,9 @@ STEPS = [
 
 PAYLOAD = ROOT / 'mod' / '3ds'
 CODE_BASE = 0x100000
-# the supported game's code layout (exheader): text, ro, data (address, pages, bytes), bss bytes
-LAYOUT = {'text': (0x100000, 0x2a2, 0x2a1784), 'ro': (0x3a2000, 0x3f, 0x3ee50), 'data': (0x3e1000, 0x13, 0x129d4)}
+# the supported game's code layout (exheader): text, ro, data (address, pages, bytes), bss bytes;
+# the text size is per version (REGIONS)
+LAYOUT = {'text': (0x100000, 0x2a2, None), 'ro': (0x3a2000, 0x3f, 0x3ee50), 'data': (0x3e1000, 0x13, 0x129d4)}
 BSS = 0x3d684
 SVC_ADD = [0x70]  # svcControlProcessMemory, used by the loader
 
@@ -65,7 +74,8 @@ def log(msg):
 
 
 def build_romfs(rom, out_romfs, verbose=False):
-    """Extract what the mod needs from the ROM and build the mod's RomFS files into out_romfs."""
+    """Extract what the mod needs from the ROM and build the mod's RomFS files into out_romfs.
+    (The P-meter sound is switched on and off in game, from the icon on the pause menu.)"""
     missing = [str(p) for p in MOD_FILES if not p.is_file()]
     if missing:
         raise FileNotFoundError('Mod data missing: ' + ', '.join(missing))
@@ -143,18 +153,50 @@ def allow_svc(exheader, caps, svc):
     raise ValueError('No free kernel capability slot for the SVC mask')
 
 
-def place_payload(exheader, code):
-    """Patch the game code with mod/3ds: returns (exheader, code.bin) for Luma3DS.
+def check_rom(path):
+    """(resolved path, region) of a supported ROM, or ValueError saying what is wrong."""
+    path = Path(path).resolve(strict=True)
+    if not path.is_file() or path.suffix.lower() not in ROM_TYPES:
+        raise ValueError('Choose a .3ds, .cci or .cxi file.')
+    with open(path, 'rb') as s:
+        try:
+            _, parts = read_cartridge(s, os.fstat(s.fileno()).st_size)
+            base, size, index = parts[0]
+            header, _, _ = read_partition(s, base, size, index)
+        except ValueError as e:
+            raise ValueError('The file is not a readable Nintendo 3DS ROM.') from e
+    product = printable_ascii(header[0x150:0x160])
+    region = next((r for r, v in REGIONS.items() if v['product'] == product), None)
+    if region is None:
+        raise ValueError(f'This is not a supported Super Mario 3D Land ROM ({product}). Use the European '
+                         '(CTR-P-AREP) or USA (CTR-P-AREE) game.')
+    if region == 'eur':
+        return validate_decrypted_rom(path), region
+    try:
+        _, code = read_code(path)
+    except ValueError:
+        code = b''
+    if hashlib.sha256(code).hexdigest() != CODE_SHA256[region]:
+        raise ValueError(f'The {REGIONS[region]["name"]} game code is not the supported version. Use a decrypted '
+                         'dump of Rev 1 with no update installed.')
+    return path, region
+
+
+def place_payload(exheader, code, region='eur'):
+    """Patch the game code with mod/3ds/<region>: returns (exheader, code.bin) for Luma3DS.
 
     Memory after the patch: the game's data, its .bss as explicit zeros (same addresses), then the
-    payload at payload_base (code + data), then the payload's .bss. The loader in the unused end of
-    the text pages makes the payload pages executable before the game's first call."""
-    info = json.loads((PAYLOAD / 'payload.json').read_text())
-    payload = (PAYLOAD / 'payload.bin').read_bytes()
-    loader = (PAYLOAD / 'loader.bin').read_bytes()
+    payload at payload_base (code + data), then the payload's .bss, also as explicit zeros (the
+    exheader's .bss size becomes 0). The loader in the unused end of the text pages makes the payload
+    pages executable before the game's first call."""
+    folder = PAYLOAD / region
+    info = json.loads((folder / 'payload.json').read_text())
+    payload = (folder / 'payload.bin').read_bytes()
+    loader = (folder / 'loader.bin').read_bytes()
     for i, name in enumerate(['text', 'ro', 'data']):
         got = struct.unpack_from('<III', exheader, 0x10 + 0x10 * i)
-        if got != LAYOUT[name]:
+        want = LAYOUT[name][:2] + (LAYOUT[name][2] or REGIONS[region]['text_size'],)
+        if got != want:
             raise ValueError(f'Unexpected {name} layout in the exheader: {[hex(v) for v in got]}')
     if struct.unpack_from('<I', exheader, 0x3C)[0] != BSS:
         raise ValueError('Unexpected .bss size in the exheader')
@@ -185,14 +227,21 @@ def place_payload(exheader, code):
     for h in info['hooks']:
         put(h['addr'], branch(h['addr'], h['tramp']))
     end = data_addr - CODE_BASE + data_size
+    # The payload's .bss goes in as explicit zeros too: the kernel does not clear .bss on hardware
+    # (the game's first call zeroes its own .bss, not ours), so it would hold leftover data.
     code = code[:end] + bytes(info['payload_base'] - (data_addr + data_size)) + payload
+    code += bytes(info['bss_end'] - info['bss_start'])
     code += bytes(-len(code) & 0xfff)
 
     exheader = bytearray(exheader)
     exheader[0xD] &= ~1  # code.bin is not compressed
-    new_data = info['bss_start'] - data_addr
+    # The text size counts the loader too: Luma3DS puts its RomFS redirection code (used for the
+    # romfs/ folder) right after the text size in the same page, and would overwrite the loader.
+    text_end = info['loader_addr'] + len(loader) - CODE_BASE
+    struct.pack_into('<I', exheader, 0x18, (text_end + 7) & ~7)
+    new_data = info['bss_end'] - data_addr
     struct.pack_into('<III', exheader, 0x30, data_addr, (new_data + 0xfff) >> 12, new_data)
-    struct.pack_into('<I', exheader, 0x3C, info['bss_end'] - info['bss_start'])
+    struct.pack_into('<I', exheader, 0x3C, 0)
     for caps in (0x370, 0x770):  # the ACI, and its copy in the AccessDesc
         if caps + 0x70 <= len(exheader):
             for svc in SVC_ADD:
@@ -200,11 +249,11 @@ def place_payload(exheader, code):
     return bytes(exheader), bytes(code)
 
 
-def build_3ds(rom, out, verbose=False):
-    title = out / 'luma' / 'titles' / TITLE
+def build_3ds(rom, out, region='eur', verbose=False):
+    title = out / 'luma' / 'titles' / REGIONS[region]['title']
     log('Patching the game code...')
     exheader, code = read_code(rom)
-    exheader, code = place_payload(exheader, code)
+    exheader, code = place_payload(exheader, code, region)
     title.mkdir(parents=True, exist_ok=True)
     (title / 'code.bin').write_bytes(code)
     (title / 'exheader.bin').write_bytes(exheader)
@@ -212,20 +261,29 @@ def build_3ds(rom, out, verbose=False):
     build_romfs(rom, title / 'romfs', verbose)
 
 
+def patch(rom, target, out, verbose=False):
+    """Check the ROM and write the mod for target ('pc' or '3ds') under out. Returns the region."""
+    log('Checking the ROM...')
+    rom, region = check_rom(rom)
+    log(f'  {REGIONS[region]["name"]} game ({REGIONS[region]["product"]})')
+    if target == 'pc':
+        if region != 'eur':
+            raise ValueError('The PC version only runs the European game; patch this ROM for 3DS instead.')
+        build_romfs(rom, out / 'userdata' / 'mods' / TITLE.lower() / 'romfs', verbose)
+    else:
+        build_3ds(rom, out, region, verbose)
+    return region
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('rom', type=Path, help='decrypted European ROM (.3ds, .cci or .cxi)')
+    ap.add_argument('rom', type=Path, help='decrypted ROM (.3ds, .cci or .cxi), European or USA')
     ap.add_argument('--target', choices=['pc', '3ds'], default='pc')
     ap.add_argument('--out', type=Path, required=True, help='output folder (see above)')
     ap.add_argument('-v', '--verbose', action='store_true', help='show every builder\'s output')
     a = ap.parse_args()
     try:
-        log('Checking the ROM...')
-        rom = validate_decrypted_rom(a.rom)
-        if a.target == 'pc':
-            build_romfs(rom, a.out / 'userdata' / 'mods' / TITLE.lower() / 'romfs', a.verbose)
-        else:
-            build_3ds(rom, a.out, a.verbose)
+        patch(a.rom, a.target, a.out, a.verbose)
     except (OSError, ValueError, RuntimeError) as e:
         ap.exit(1, f'error: {e}\n')
     log('Done.')

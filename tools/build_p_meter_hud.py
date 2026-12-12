@@ -1,7 +1,7 @@
 ﻿"""P-meter HUD assets for the Tanooki flight mod (3DS-native, LayeredFS romfs files).
 
 1. LocalizedData/<lang>/LayoutData/Font.szs
-   PictureFont20.bcfnt (the HUD counter font, identical in all eight languages) gets three
+   PictureFont20.bcfnt (the HUD counter font, identical in every language) gets three
    glyphs in free cells of its last sheet:
        U+E000 unlit arrow, U+E001 lit arrow, U+E002 unlit P-wing
    (the lit P-wing is the font's own 'p', glyph 21). The sheet keeps its size; only the
@@ -11,11 +11,17 @@
    hidden, wider text boxes and the root pane moved to the bottom left. The new name has
    the same length as the old one, so the NARC name table is patched in place.
 
-src/mod_flight.cpp creates the layout from the player's init and writes the meter into
+3. LayoutData/PauseSoundToggleIcon.szs
+   The pause menu's P-sound on/off icon: the same copy of CounterTimeLimitMini, sized for the
+   bottom screen (320 x 240), moved next to Mario's head and scaled up, with PauseMenu's
+   InitLayoutActor.byml so it updates while paused and draws on the pause menu's bottom screen.
+
+src/mod_flight.cpp creates the layouts from the player's init and writes the meter into
 its TxtTime pane with the game's own pane string call.
 
 Run: python tools/build_p_meter_hud.py [romfs dir] [out romfs dir]
 """
+import math
 import os
 import struct
 import sys
@@ -28,12 +34,20 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 ROMFS = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 're', 'full', 'romfs')
 OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
     ROOT, 'dist', 'userdata', 'mods', '0004000000053f00', 'romfs')
-LANGS = ['EuDutch', 'EuEnglish', 'EuFrench', 'EuGerman', 'EuItalian', 'EuPortuguese',
-         'EuRussian', 'EuSpanish']
+# every language the ROM has (EUR: EuDutch .. EuSpanish, USA: UsEnglish, UsFrench, UsSpanish)
+LANGS = sorted(d for d in os.listdir(os.path.join(ROMFS, 'LocalizedData'))
+               if os.path.isfile(os.path.join(ROMFS, 'LocalizedData', d, 'LayoutData', 'Font.szs')))
 SRC_LAYOUT, NEW_LAYOUT = 'CounterTimeLimitMini', 'CounterPowerMeterRun'
 assert len(SRC_LAYOUT) == len(NEW_LAYOUT)
+ICON_LAYOUT, ICON_INIT_FROM = 'PauseSoundToggleIcon', 'PauseMenu'
+assert len(SRC_LAYOUT) == len(ICON_LAYOUT)
+# icon centre (73, 98) in layout space = bottom screen pixel (233, 22), left of Mario's head on the
+# pause menu; the root scale also scales the counter pane's -105 offset
+ICON_SCALE = 1.4
+ICON_ROOT = (73.0, 98.0 + 105.0 * ICON_SCALE)
 
 ARROW_OFF, ARROW_ON, PWING_OFF, PWING_ON = 0xE000, 0xE001, 0xE002, ord('p')
+SOUND_ON, SOUND_OFF = 0xE003, 0xE004  # the pause icon: P-wing (lit / unlit) with a speaker on it
 ROOT_X = 125.0        # layout root pane x (+ = bottom right) (the counter pane itself sits at y = -105)
 TEXT_WIDTH = 160.0    # text box width (was 32)
 TEXT_BUF_BYTES = 32   # UTF-16 buffer of the text boxes: 7 meter glyphs + NUL fit easily
@@ -93,6 +107,93 @@ def arrow(lit):
             n = ss * ss
             if acc[3]:
                 img[y][x] = (acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], 255 * acc[3] / n)
+    return img
+
+
+def speaker_dist(px, py):
+    """Signed distance to a cartoon speaker with one sound wave, in its own frame (facing +x)."""
+    # box: rounded rectangle
+    qx, qy = abs(px + 5.0) - 2.2, abs(py) - 3.6
+    box = min(max(qx, qy), 0.0) + (max(qx, 0.0) ** 2 + max(qy, 0.0) ** 2) ** 0.5 - 1.3
+    cone = tri_dist(px, py, [(-3.5, -3.6), (2.8, -8.3), (2.8, 8.3), (-3.5, 3.6)])
+    cone -= 0.6  # rounder corners
+    # one wave: an arc around (2.8, 0), rounded ends
+    cx, cy, rad, half, ang = px - 2.8, py, 7.2, 1.35, 0.85
+    a = math.atan2(cy, cx)
+    if abs(a) <= ang:
+        wave = abs((cx * cx + cy * cy) ** 0.5 - rad) - half
+    else:
+        ex, ey = rad * math.cos(ang), rad * math.sin(ang) * (1 if a > 0 else -1)
+        wave = ((cx - ex) ** 2 + (cy - ey) ** 2) ** 0.5 - half
+    return min(box, cone, wave)
+
+
+def shrunk(img, k, ox, oy):
+    """img scaled by k (bilinear, premultiplied) with its top left moved to (ox, oy)."""
+    def px(x, y):
+        if 0 <= x < 32 and 0 <= y < 32:
+            r, g, b, a = img[y][x]
+            return (r * a, g * a, b * a, a)
+        return (0, 0, 0, 0)
+    out = []
+    for y in range(32):
+        row = []
+        for x in range(32):
+            sx, sy = (x + 0.5 - ox) / k - 0.5, (y + 0.5 - oy) / k - 0.5
+            x0, y0 = math.floor(sx), math.floor(sy)
+            fx, fy = sx - x0, sy - y0
+            acc = [0.0] * 4
+            for dx, dy, w in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)),
+                              (0, 1, (1 - fx) * fy), (1, 1, fx * fy)):
+                v = px(x0 + dx, y0 + dy)
+                for c in range(4):
+                    acc[c] += v[c] * w
+            a = acc[3]
+            row.append((acc[0] / a, acc[1] / a, acc[2] / a, a) if a > 0.5 else (0, 0, 0, 0))
+        out.append(row)
+    return out
+
+
+def with_speaker(base):
+    """The P-wing a little smaller at the upper right, a grey speaker with one wave over its
+    bottom left, turned 30 degrees up to the right."""
+    base = shrunk(base, 0.82, 5.0, 0.0)
+    cx, cy, scale, turn = 8.5, 24.0, 0.7, math.radians(30)
+    cs, sn = math.cos(turn), math.sin(turn)
+    top, bot = (240, 240, 246), (150, 152, 164)
+    img = [list(row) for row in base]
+    ss = 4
+    for y in range(32):
+        for x in range(32):
+            acc = [0.0, 0.0, 0.0, 0.0]
+            for sy in range(ss):
+                for sx in range(ss):
+                    px, py = x + (sx + 0.5) / ss - cx, y + (sy + 0.5) / ss - cy
+                    # screen y points down: turning up-right is a negative angle on screen
+                    lx = (px * cs - py * sn) / scale
+                    ly = (px * sn + py * cs) / scale
+                    dd = speaker_dist(lx, ly) * scale
+                    if dd < -0.5:
+                        t = max(0.0, min(1.0, (py + 7.0) / 14.0))
+                        c, al = lerp(top, bot, t), 1.0
+                    elif dd < 0.7:
+                        c, al = (20, 20, 24), 1.0
+                    elif dd < 1.6:
+                        c, al = (0, 0, 0), 0.25
+                    else:
+                        continue
+                    for k in range(3):
+                        acc[k] += c[k] * al
+                    acc[3] += al
+            if not acc[3]:
+                continue
+            fa = acc[3] / (ss * ss)
+            fc = [acc[k] / acc[3] for k in range(3)]
+            r, g, b, a = base[y][x]
+            ba = a / 255.0
+            oa = fa + ba * (1 - fa)
+            mix = [(fc[k] * fa + (r, g, b)[k] * ba * (1 - fa)) / oa for k in range(3)]
+            img[y][x] = (mix[0], mix[1], mix[2], 255 * oa)
     return img
 
 
@@ -168,12 +269,15 @@ def patch_font(src):
 
     sh = Sheets(d, tglp)
     capacity = u16(d, tglp + 0x10) * u16(d, tglp + 0x14) * u16(d, tglp + 0x16)
-    new = {ARROW_OFF: arrow(False), ARROW_ON: arrow(True), PWING_OFF: dimmed(sh.get(pwing))}
+    pw_on = sh.get(pwing)
+    pw_off = dimmed(pw_on)
+    new = {ARROW_OFF: arrow(False), ARROW_ON: arrow(True), PWING_OFF: pw_off,
+           SOUND_ON: with_speaker(pw_on), SOUND_OFF: with_speaker(pw_off)}
     gid = len(widths)
     assert gid + len(new) <= capacity, 'no free glyph cells'
     for code, img in new.items():
         sh.put(gid, img)
-        widths.append((-3, 28, 18) if code != PWING_OFF else widths[pwing])
+        widths.append(widths[pwing] if code in (PWING_OFF, SOUND_ON, SOUND_OFF) else (-3, 28, 18))
         pairs.append((code, gid))
         gid += 1
     pairs.sort()
@@ -238,15 +342,20 @@ def file_data(d, idx):
     return d[img + a:img + b]
 
 
-def patch_layout(blyt):
+def patch_layout(blyt, icon=False):
     d = bytearray(blyt)
     assert d[:4] == b'CLYT'
     o, seen = u16(d, 6), set()
     for _ in range(u16(d, 0x10)):
         tag, size = d[o:o + 4], u32(d, o + 4)
+        if tag == b'lyt1' and icon:
+            struct.pack_into('<f', d, o + 0x0c, 320.0)  # bottom screen width (was 400)
         if tag in (b'pan1', b'pic1', b'txt1'):
             name = d[o + 0x0c:o + 0x1c].split(b'\0')[0].decode()
-            if name == 'RootPane':
+            if name == 'RootPane' and icon:
+                struct.pack_into('<2f', d, o + 0x24, *ICON_ROOT)
+                struct.pack_into('<2f', d, o + 0x3c, ICON_SCALE, ICON_SCALE)
+            elif name == 'RootPane':
                 struct.pack_into('<f', d, o + 0x24, ROOT_X)
             elif name == 'PicBase':
                 d[o + 8] &= ~1  # not visible
@@ -263,16 +372,20 @@ def patch_layout(blyt):
     return bytes(d)
 
 
-def build_layout():
+def build_layout(new=NEW_LAYOUT, icon=False):
     src = yaz0(open(os.path.join(ROMFS, 'LayoutData', SRC_LAYOUT + '.szs'), 'rb').read())
     idx = find_file(src, f'blyt/{SRC_LAYOUT}.bclyt')
-    d = narc_replace(src, idx, patch_layout(file_data(src, idx)))
+    d = narc_replace(src, idx, patch_layout(file_data(src, idx), icon))
+    if icon:  # update while paused, draw on the pause menu's bottom screen
+        menu = yaz0(open(os.path.join(ROMFS, 'LayoutData', ICON_INIT_FROM + '.szs'), 'rb').read())
+        init = file_data(menu, find_file(menu, 'InitLayoutActor.byml'))
+        d = narc_replace(d, find_file(d, 'InitLayoutActor.byml'), init)
     no, size = narc_names(d)
     names = d[no:no + size]
     count = names.count(SRC_LAYOUT.encode())
     assert count >= 2, count
-    d = d[:no] + names.replace(SRC_LAYOUT.encode(), NEW_LAYOUT.encode()) + d[no + size:]
-    assert find_file(d, f'blyt/{NEW_LAYOUT}.bclyt') == idx
+    d = d[:no] + names.replace(SRC_LAYOUT.encode(), new.encode()) + d[no + size:]
+    assert find_file(d, f'blyt/{new}.bclyt') == idx
     return yaz0_compress(bytes(d)), count
 
 
@@ -298,6 +411,9 @@ def main():
         print(f'{rel}: PictureFont20 {len(font)} -> {len(font_cache[font])} bytes')
     blob, renamed = build_layout()
     p = write(os.path.join('LayoutData', NEW_LAYOUT + '.szs'), blob)
+    print(f'{p}: {renamed} names renamed, {len(blob)} bytes')
+    blob, renamed = build_layout(ICON_LAYOUT, icon=True)
+    p = write(os.path.join('LayoutData', ICON_LAYOUT + '.szs'), blob)
     print(f'{p}: {renamed} names renamed, {len(blob)} bytes')
 
 
