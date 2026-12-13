@@ -19,3 +19,4 @@ aes_keys*.txt
 !/re/xref.py
 !/re/tools/
 /re/tools/__pycache__/
+/release/
