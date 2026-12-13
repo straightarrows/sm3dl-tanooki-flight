@@ -184,7 +184,7 @@ Hook 0x35ef54 (failure branch, `ldr r0,[r4,#100]`) -> sm3dl_frame_out: left/righ
 miss moves the player pose ([player+20]+4) back inside along the horizontal camera
 right axis (max 60/frame) and sets the counter to -1. More than 150 out (a wall
 held him back, or a camera cut): no push, original count -> squish/kill. Bottom
-miss: original kill. 2-Airship: plain FrameOutChecker 168 (left only), on while
+miss: original kill. Above the top edge (height > half-height) or depth <= 0: counter cleared, no kill (the side planes converge toward the eye, so flying high over a low autoscroll camera failed the left test everywhere; 3-5 SweetsScrollStage killed him). 3-5 = SweetsScrollStage per ObjectData/GameSystemDataTable.szs CourseList.byml (World 3: DesertRuin, AquariumSwim, toad house, SkyChikuwa, MountainRope, SweetsScroll, FortressSpike). 2-Airship: plain FrameOutChecker 168 (left only), on while
 SwitchKeepOnArea 9/20 hold switch 44.
 
 ## Pause menu P-sound icon

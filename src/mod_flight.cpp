@@ -1394,6 +1394,15 @@ extern "C" void sm3dl_frame_out(Ctx *ctx) {
     float half_w = slope_w * depth + margin_w * FRAME_MARGIN;
     float half_h = slope_h * depth + margin_h * FRAME_MARGIN;
     if (rd8(self + 106) && height < -half_h) return; // fell below the screen: original kill
+    // Above the top of the screen (flying), or above the camera itself: the side planes meet
+    // toward the eye, so the game's left test fails there for any position and the count killed
+    // him (3-5 SweetsScrollStage). As in SMB3, flying over the top is allowed; the edges count
+    // again once he is back down in view.
+    if (height > half_h || depth <= 0.0f) {
+        FLOG("frame out: above the screen (%.0f over the top), not counted", height - half_h);
+        wr32(self + 100, 0xffffffffu); // the branch adds 1: count back to 0
+        return;
+    }
     float need = 0.0f; // signed change of `side` that brings him back inside
     if (side < -half_w) need = -half_w - side;
     else if (rd8(self + 105) && side > half_w) need = half_w - side;
