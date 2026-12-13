@@ -58,10 +58,14 @@ HOOKS = [
     hook([0x0032153c], 0xe1a04000, 'mov r4, r0 (PauseMenuLayoutActor exeSelect)',
          ['extern void sm3dl_pause_select(Ctx *, uint32_t); sm3dl_pause_select(ctx, {addr});'],
          comment=['P-sound icon: shown and tapped on the in-level pause menu bottom screen.']),
+    hook([0x00180a28], 0xe1a04000, 'mov r4, r0 (CameraArea found for the player)',
+         ['extern uint32_t sm3dl_flight_camera_area(uint32_t, uint32_t); '
+          'ctx->r[0] = sm3dl_flight_camera_area(ctx->r[0], ctx->r[5]);'],
+         comment=['Camera zone: above the top of every CameraArea box in flight, keep the current one.']),
     hook([0x001c2b04], 0xe3500001, 'cmp r0, #1',
          ['extern uint32_t sm3dl_flight_view_keep(uint32_t); ctx->r[0] = sm3dl_flight_view_keep(ctx->r[0]);'],
          comment=['Flight culling: ViewCtrlArea flags, SwitchKeepOnArea switches and',
-                  'the per-actor draw distance. The game camera is left alone.']),
+                  'the per-actor draw distance.']),
     hook([0x001d7aec], 0xe1a01000, 'mov r1, r0',
          ['extern uint32_t sm3dl_flight_view_pos(uint32_t, uint32_t); '
           'ctx->r[0] = sm3dl_flight_view_pos(ctx->r[0], ctx->r[13]);']),

@@ -702,6 +702,70 @@ extern "C" void sm3ds_diag_tick() {
 }
 #endif
 
+// Camera height cap, lifted in flight. A stage's camera areas (CameraParam.byml) can give the
+// camera a LimitBoxMax; its Y is a ceiling the camera never rises above (86 stages have one, e.g.
+// the World 1 castle and the airships), so Mario flies off the top of the screen. While aloft after
+// a flight takeoff, the active camera poser's max Y is raised to FLT_MAX; the original value goes
+// back when Mario lands or the camera area changes. Nothing else of the camera changes, and outside
+// flight every camera is the game's own.
+// Active poser: 0x265e80() (camera director update 0x277694). Pose classes with a limit box
+// (vtable -> LimitBoxMax.Y offset): Parallel 0x3ce5a0 (param load 0x18c2d8, max at +120),
+// ParallelTarget 0x3d0e08 (0x1b678c, +112) and Tower 0x3ccfb8 (0x17a250, +112).
+constexpr uint32_t ACTIVE_POSER = TX(0x265e80);
+static bool aloft_now();
+uint32_t cam_poser = 0, cam_vtbl = 0, cam_at = 0; // poser whose cap is lifted, its vtable, Y address
+float cam_saved = 0.0f;                           // its original LimitBoxMax.Y
+
+uint32_t cap_offset(uint32_t vtbl) {
+    switch (vtbl) {
+    case 0x3ce5a0u: return 124;
+    case 0x3d0e08u: return 116;
+    case 0x3ccfb8u: return 116;
+    default: return 0;
+    }
+}
+
+void camera_cap_restore() {
+    if (cam_poser && readable(cam_poser, 4) && rd32(cam_poser) == cam_vtbl && readable(cam_at, 4))
+        mod_memcpy(gptr(cam_at), &cam_saved, sizeof cam_saved);
+    cam_poser = 0;
+}
+
+void camera_cap_update(Ctx *ctx, uint32_t ret) {
+    uint32_t poser = 0, off = 0;
+    if (aloft_now() && env_flag("SM3DL_FLIGHT_CAMERA_CAP", true)) {
+        poser = gcall(ctx, ACTIVE_POSER, ret, 0);
+        if (poser && readable(poser, 4)) off = cap_offset(rd32(poser));
+        if (!off || !readable(poser + off, 4)) poser = 0;
+    }
+    if (cam_poser && cam_poser != poser) {
+        camera_cap_restore();
+        FLOG("camera cap restored");
+    }
+    if (!poser) return;
+    if (cam_poser != poser) {
+        cam_poser = poser;
+        cam_vtbl = rd32(poser);
+        cam_at = poser + off;
+        cam_saved = rd_f32(cam_at);
+        FLOG("camera cap %.0f lifted (poser vtable 0x%x)", cam_saved, cam_vtbl);
+    }
+    const float none = 3.4028234663852886e38f;
+    mod_memcpy(gptr(cam_at), &none, sizeof none);
+}
+
+// Camera zone. CameraAreaActor update 0x180a10 looks up the CameraArea box holding the player
+// (0x26dd74) and, on a change, swaps camera users; [r5] is the current area. The boxes stop not far
+// above the floor, so a flying Mario leaves them through the top, the lookup finds none and the
+// game falls back to a default camera that stays put (World 1 castle). While aloft, "no area" keeps
+// the current one; entering another box still switches as normal.
+extern "C" uint32_t sm3dl_flight_camera_area(uint32_t found, uint32_t current_at) {
+    HOOK_TIMER;
+    if (found || !aloft_now() || !env_flag("SM3DL_FLIGHT_CAMERA_CAP", true) || !readable(current_at, 4))
+        return found;
+    return rd32(current_at);
+}
+
 // once per frame from the ground move controller
 extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
     HOOK_TIMER;
@@ -741,6 +805,7 @@ extern "C" void sm3dl_flight_ground(Ctx *ctx, uint32_t ret) {
     ++g.ground_calls;
     if (!g.seen_ground) FLOG("ground hook running");
     g.seen_ground = true;
+    camera_cap_update(ctx, ret);
 
     bool airborne = g.seen_air && air_recent(g.last_air, g.air_mark, now);
     if (airborne) { // the meter holds while in the air

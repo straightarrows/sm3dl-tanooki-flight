@@ -1,13 +1,13 @@
 {
  "payload_base": 4399104,
- "bss_start": 4421328,
- "bss_end": 4422160,
+ "bss_start": 4422112,
+ "bss_end": 4422960,
  "loader_addr": 3807232,
  "entry": {
   "addr": 1048576,
   "raw": 3942645767
  },
- "options": 4421312,
+ "options": 4422096,
  "hooks": [
   {
    "addr": 1701604,
@@ -64,40 +64,46 @@
    "tramp": 4400448
   },
   {
+   "addr": 1575456,
+   "raw": 3785375744,
+   "asm": "mov r4, r0 (CameraArea found for the player)",
+   "tramp": 4400616
+  },
+  {
    "addr": 1846012,
    "raw": 3813670913,
    "asm": "cmp r0, #1",
-   "tramp": 4400616
+   "tramp": 4400784
   },
   {
    "addr": 1932004,
    "raw": 3785363456,
    "asm": "mov r1, r0",
-   "tramp": 4400784
+   "tramp": 4400952
   },
   {
    "addr": 2544584,
    "raw": 3785396225,
    "asm": "mov r9, r1",
-   "tramp": 4400952
+   "tramp": 4401120
   },
   {
    "addr": 2544720,
    "raw": 3813670912,
    "asm": "cmp r0, #0 (box contains the position)",
-   "tramp": 4401120
+   "tramp": 4401288
   },
   {
    "addr": 1917028,
    "raw": 3813670912,
    "asm": "cmp r0, #0",
-   "tramp": 4401288
+   "tramp": 4401456
   },
   {
    "addr": 1917024,
    "raw": 3943003362,
    "asm": "bl 0x3313f8",
-   "tramp": 4401456
+   "tramp": 4401624
   }
  ]
 }
