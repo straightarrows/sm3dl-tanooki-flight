@@ -508,8 +508,9 @@ uint32_t make_counter(Ctx *ctx, uint32_t ret, uint32_t lytinfo, uint32_t name_at
 const char PS_LAYOUT[] = "PauseSoundToggleIcon";
 constexpr uint32_t CONTROLLERS = 0x3e26bc;
 constexpr uint32_t TOUCH_POS = TX(0x1d7a3c);
-// touch box (bottom screen pixels) around the icon at (233, 22), left of Mario's head
-constexpr float PS_X0 = 207.0f, PS_X1 = 259.0f, PS_Y1 = 50.0f;
+// touch box (bottom screen pixels) around the icon at (218, 22), left of Mario's head
+// (tools/build_p_meter_hud.py ICON_ROOT x + 160)
+constexpr float PS_X0 = 192.0f, PS_X1 = 244.0f, PS_Y1 = 50.0f;
 uint32_t ps_counter = 0;                     // icon the state below belongs to
 bool ps_shown = false, ps_text_on = false, ps_was_down = true;
 

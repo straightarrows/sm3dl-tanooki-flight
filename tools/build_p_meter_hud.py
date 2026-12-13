@@ -41,10 +41,11 @@ SRC_LAYOUT, NEW_LAYOUT = 'CounterTimeLimitMini', 'CounterPowerMeterRun'
 assert len(SRC_LAYOUT) == len(NEW_LAYOUT)
 ICON_LAYOUT, ICON_INIT_FROM = 'PauseSoundToggleIcon', 'PauseMenu'
 assert len(SRC_LAYOUT) == len(ICON_LAYOUT)
-# icon centre (73, 98) in layout space = bottom screen pixel (233, 22), left of Mario's head on the
-# pause menu; the root scale also scales the counter pane's -105 offset
+# icon centre (58, 98) in layout space = bottom screen pixel (218, 22), left of Mario's head on the
+# pause menu, clear of it even with a two-digit lives count (at x 73 that count covered the
+# icon, at x 43 the star coins did); the root scale also scales the counter pane's -105 offset
 ICON_SCALE = 1.4
-ICON_ROOT = (73.0, 98.0 + 105.0 * ICON_SCALE)
+ICON_ROOT = (58.0, 98.0 + 105.0 * ICON_SCALE)
 
 ARROW_OFF, ARROW_ON, PWING_OFF, PWING_ON = 0xE000, 0xE001, 0xE002, ord('p')
 SOUND_ON, SOUND_OFF = 0xE003, 0xE004  # the pause icon: P-wing (lit / unlit) with a speaker on it
