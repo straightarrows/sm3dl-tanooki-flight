@@ -192,3 +192,8 @@ SwitchKeepOnArea 9/20 hold switch 44.
 - Made next to the HUD counter at player init; shown from a hook in PauseMenuLayoutActor exeSelect (0x32153c `mov r4, r0`, r0 = menu), hidden by the next gameplay frame.
 - Touch: list = *0x3e26bc, [list+208] count, X = [[list+216]]; [X+16] bit0 hold, bit1 trigger, bit2 release. Position (floats, bottom-screen pixels) via 0x1d7a3c(0) (= X+4+272). Layout space = (x-160, 120-y).
 - Switch is RAM only (sm3ds_options bit 0 / PC static): on at every boot.
+
+## 7-3 / 7-4 death areas and HUD after respawn (2026-12-16)
+- 7-3 = RopeClimbStage, 7-4 = InsideClockStage (CourseList World 7: UnderseaTunnel, NeedleRoller, toad house, RopeClimb, InsideClock, WoodFall, BattleShipRoller).
+- DeathArea boxes: y from pos_y up by 1000*scale_y, x/z +-500*scale around pos (checked against 3-4 l_id 77 = y 750..4050). build_stage_fixes.py buries the mid-air ones: 7-3 l_id 10/11/30/31/32/39, 7-4 l_id 5/23/29/30/34-37. Floors (7-3 0/19/21, 7-4 3) and 7-4 outer walls 19-22 stay.
+- HUD missing after a death in flight: the respawned PlayerActor gets its counters at the old addresses, so p_meter_hud_update saw no new counter and kept hud_shown = true (no appear). sm3dl_hud_player_init now clears hud_counter/hud_shown and ps_counter/ps_shown.

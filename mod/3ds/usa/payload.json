@@ -1,13 +1,13 @@
 {
  "payload_base": 4399104,
- "bss_start": 4422064,
- "bss_end": 4422912,
+ "bss_start": 4422120,
+ "bss_end": 4422976,
  "loader_addr": 3807232,
  "entry": {
   "addr": 1048576,
   "raw": 3942645767
  },
- "options": 4422048,
+ "options": 4422104,
  "hooks": [
   {
    "addr": 1701604,

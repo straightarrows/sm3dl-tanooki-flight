@@ -580,6 +580,12 @@ extern "C" void sm3dl_hud_player_init(Ctx *ctx, uint32_t ret) {
     uint32_t player = ctx->r[4];
     for (auto &e : hud)
         if (e.player == player) e = {};
+    // A respawn often gets its new counters at the old addresses: forget what the old ones
+    // showed, or a meter shown at death (died in flight) is never told to appear again.
+    hud_counter = 0;
+    hud_shown = false;
+    ps_counter = 0;
+    ps_shown = false;
     if (!config().enabled || !p_meter_hud_ok()) return;
     uint32_t sp = ctx->r[13];
     if (!readable(sp + 180, 4)) return;

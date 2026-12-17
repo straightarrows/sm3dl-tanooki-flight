@@ -16,6 +16,15 @@ file keeps its layout and works with the game's own loader.
       and KoopaFirstStage l_id 33: a flat plane ~2900 above the Bowser arena
       (y 2957 / 2932, 200 thick, x/z +-5000 around the goal tower). Flying up
       over the fight killed him. The lava floor (l_id 48 / 70) still catches falls.
+  7-3 RopeClimbStage: every DeathArea above the pit floors, which blocked flying across the
+      chasm before the last climb: l_id 10 / 11 (boxes y -2400..1600 at x 2250 / 5850),
+      30 / 31 / 32 (tilted plates at y 1550), 39 (a pillar y -2550..13450 at x -2075).
+      The floors l_id 0 (top y -1175), 19 and 21 (top y 75) still catch falls.
+  7-4 InsideClockStage: the ceiling slab l_id 5 (y 1700..2700), the inner walls 23 / 29 / 30
+      between the left and right halves (y -1100..8900), and the small mid-air boxes
+      34 / 35 / 36 / 37 (y ~1000..3300). The floor l_id 3 (top y 450) and the outer walls
+      19..22 stay.
+  (Areas are boxes from pos_y up by 1000 * scale_y, +- 500 * scale_x / scale_z around pos.)
 
 Run: python tools/build_stage_fixes.py [romfs dir] [out romfs dir]
 """
@@ -39,7 +48,8 @@ FIXES = [
     (['MountainRopeStageMap1', 'MountainRopeStageMap2'], 'DeathArea', 78),
     (['KoopaSecondStageMap1', 'KoopaSecondStageMap2', 'KoopaSecondStageMap3'], 'DeathArea', 43),
     (['KoopaFirstStageMap1', 'KoopaFirstStageMap2', 'KoopaFirstStageMap3'], 'DeathArea', 33),
-]
+] + [(['RopeClimbStageMap1', 'RopeClimbStageMap2'], 'DeathArea', i) for i in (10, 11, 30, 31, 32, 39)] \
+  + [(['InsideClockStageMap1'], 'DeathArea', i) for i in (5, 23, 29, 30, 34, 35, 36, 37)]
 BURY_Y = -100000.0
 
 
